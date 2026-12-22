@@ -1,4 +1,6 @@
 import {
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   stringField,
@@ -24,40 +26,35 @@ export const paddleCustomers: CustomerProvider = {
     );
   },
   async get(context, externalId) {
-    return paddleResult(
-      context,
-      decode(
-        (
-          await paddleRequest(context, "GET", `/customers/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+    const snapshot = decode(
+      (await paddleRequest(context, "GET", `/customers/${encodeURIComponent(externalId)}`)).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("paddle", "paddle.customer.read");
+    return paddleResult(context, snapshot);
   },
   async update(context, externalId, input) {
-    return paddleResult(
-      context,
-      decode(
-        (
-          await paddleRequest(context, "PATCH", `/customers/${encodeURIComponent(externalId)}`, {
-            ...(input.email === undefined ? {} : { email: input.email }),
-            ...(input.name === undefined ? {} : { name: input.name }),
-            ...(input.metadata === undefined ? {} : { custom_data: input.metadata }),
-          })
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await paddleRequest(context, "PATCH", `/customers/${encodeURIComponent(externalId)}`, {
+          ...(input.email === undefined ? {} : { email: input.email }),
+          ...(input.name === undefined ? {} : { name: input.name }),
+          ...(input.metadata === undefined ? {} : { custom_data: input.metadata }),
+        })
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("paddle", "paddle.customer.update");
+    return paddleResult(context, snapshot);
   },
   async tombstone(context, externalId) {
-    return paddleResult(
-      context,
-      decode(
-        (
-          await paddleRequest(context, "PATCH", `/customers/${encodeURIComponent(externalId)}`, {
-            status: "archived",
-          })
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await paddleRequest(context, "PATCH", `/customers/${encodeURIComponent(externalId)}`, {
+          status: "archived",
+        })
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("paddle", "paddle.customer.tombstone");
+    return paddleResult(context, snapshot);
   },
   async portal(context, externalId) {
     const root = object(
@@ -77,7 +74,11 @@ export const paddleCustomers: CustomerProvider = {
     const general = object(urls.general, "paddle", "paddle.portal.decode");
     return paddleResult(context, {
       externalId,
-      url: stringField(general, "overview", "paddle", "paddle.portal.decode"),
+      url: assertHostedHttpsUrl(
+        stringField(general, "overview", "paddle", "paddle.portal.decode"),
+        "paddle",
+        "paddle.portal.decode",
+      ),
     });
   },
 };

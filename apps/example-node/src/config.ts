@@ -1,40 +1,52 @@
-import type { ProviderAdapter } from "@polybill/adapter-kit";
+import type { ProviderAdapter, ResolvedCredentials } from "@polybill/adapter-kit";
 import { parseId, type ConnectionRef, type ProviderName } from "@polybill/core";
 import { createCreemAdapter } from "@polybill/provider-creem";
 import { createDodoAdapter } from "@polybill/provider-dodo";
+import { createFastSpringAdapter } from "@polybill/provider-fastspring";
 import { createLemonSqueezyAdapter } from "@polybill/provider-lemonsqueezy";
 import { createPaddleAdapter } from "@polybill/provider-paddle";
 import { createPolarAdapter } from "@polybill/provider-polar";
-import { createStripeAdapter } from "@polybill/provider-stripe";
+import { createStripeAdapter, createStripeManagedPaymentsAdapter } from "@polybill/provider-stripe";
 import { createWaffoAdapter } from "@polybill/provider-waffo";
 import { createX402Adapter } from "@polybill/provider-x402";
+import { providerName } from "@polybill/webhooks";
 
 type ConfiguredProvider = Exclude<ProviderName, "fake">;
 
 export interface NodeConfig {
   readonly port: number;
   readonly connection: ConnectionRef & { readonly provider: ConfiguredProvider };
-  readonly apiKey: string;
+  readonly credentials: ResolvedCredentials;
   readonly webhookSecret: string;
   readonly adapter: ProviderAdapter;
 }
 
 export function nodeConfig(env: NodeJS.ProcessEnv): NodeConfig {
   const tenantId = parseId<"TenantId">(env.POLYBILL_TENANT_ID ?? "ten_nodeexample", "ten");
-  const provider = providerName(env.POLYBILL_PROVIDER ?? "stripe");
+  const provider = configuredProvider(env.POLYBILL_PROVIDER ?? "stripe");
+  const rawEnv = env.POLYBILL_ENVIRONMENT ?? "test";
+  if (rawEnv !== "test" && rawEnv !== "live")
+    throw new TypeError("POLYBILL_ENVIRONMENT must be test or live");
+  const environment = rawEnv;
   const port = Number(env.PORT ?? "8788");
   if (!Number.isSafeInteger(port) || port < 1 || port > 65_535)
     throw new TypeError("PORT is invalid");
+  const webhookSecret =
+    environment === "live"
+      ? required(env.POLYBILL_WEBHOOK_SECRET, "POLYBILL_WEBHOOK_SECRET")
+      : env.POLYBILL_WEBHOOK_SECRET || "replace-me";
+  if (environment === "live" && webhookSecret === "replace-me")
+    throw new TypeError("POLYBILL_WEBHOOK_SECRET cannot use the development placeholder in live");
   return {
     port,
     connection: {
       id: parseId<"ConnectionId">(env.POLYBILL_CONNECTION_ID ?? "conn_nodeexample", "conn"),
       tenantId,
       provider,
-      environment: env.POLYBILL_ENVIRONMENT === "live" ? "live" : "test",
+      environment,
     },
-    apiKey: env.POLYBILL_API_KEY ?? "replace-me",
-    webhookSecret: env.POLYBILL_WEBHOOK_SECRET ?? "replace-me",
+    credentials: credentials(env, provider, environment),
+    webhookSecret,
     adapter: adapter(provider, env),
   };
 }
@@ -43,6 +55,10 @@ function adapter(provider: ConfiguredProvider, env: NodeJS.ProcessEnv): Provider
   switch (provider) {
     case "stripe":
       return createStripeAdapter();
+    case "stripe-managed-payments":
+      return createStripeManagedPaymentsAdapter();
+    case "fastspring":
+      return createFastSpringAdapter();
     case "dodo":
       return createDodoAdapter();
     case "polar":
@@ -78,11 +94,48 @@ function adapter(provider: ConfiguredProvider, env: NodeJS.ProcessEnv): Provider
   }
 }
 
-function providerName(value: string): ConfiguredProvider {
-  if (value === "lemon-squeezy" || value === "lemonSqueezy") return "lemonSqueezy";
-  if (["stripe", "dodo", "polar", "creem", "waffo", "paddle", "x402"].includes(value))
-    return value as Exclude<ConfiguredProvider, "lemonSqueezy">;
+function configuredProvider(value: string): ConfiguredProvider {
+  const name = providerName(value === "lemonSqueezy" ? "lemon-squeezy" : value);
+  if (name !== undefined && name !== "fake") return name;
   throw new TypeError("POLYBILL_PROVIDER is invalid");
+}
+
+function credentials(
+  env: NodeJS.ProcessEnv,
+  provider: ConfiguredProvider,
+  environment: ConnectionRef["environment"],
+): ResolvedCredentials {
+  if (environment === "live" && env.POLYBILL_API_KEY === "replace-me")
+    throw new TypeError("POLYBILL_API_KEY cannot use the development placeholder in live");
+  if (provider === "fastspring")
+    return {
+      environment,
+      username: required(env.POLYBILL_FASTSPRING_USERNAME, "POLYBILL_FASTSPRING_USERNAME"),
+      password: required(env.POLYBILL_API_KEY, "POLYBILL_API_KEY"),
+      checkoutPath: required(
+        env.POLYBILL_FASTSPRING_CHECKOUT_PATH,
+        "POLYBILL_FASTSPRING_CHECKOUT_PATH",
+      ),
+      commercialTermsRef: required(
+        env.POLYBILL_COMMERCIAL_TERMS_REF,
+        "POLYBILL_COMMERCIAL_TERMS_REF",
+      ),
+    };
+  if (provider === "stripe-managed-payments")
+    return {
+      apiKey: required(env.POLYBILL_API_KEY, "POLYBILL_API_KEY"),
+      managedPaymentsTermsRef: required(
+        env.POLYBILL_COMMERCIAL_TERMS_REF,
+        "POLYBILL_COMMERCIAL_TERMS_REF",
+      ),
+    };
+  const apiKey =
+    environment === "live"
+      ? required(env.POLYBILL_API_KEY, "POLYBILL_API_KEY")
+      : env.POLYBILL_API_KEY || "replace-me";
+  if (environment === "live" && apiKey === "replace-me")
+    throw new TypeError("POLYBILL_API_KEY cannot use the development placeholder in live");
+  return { apiKey };
 }
 
 function memoryNonceStore() {

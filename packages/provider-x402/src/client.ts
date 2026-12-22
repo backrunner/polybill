@@ -32,6 +32,7 @@ export class InjectedMerchantClient extends MerchantClient {
       provider: "x402",
       deadline: this.#context.deadline,
       clock: this.#context.clock,
+      allowInsecureLoopback: this.#context.connection.environment === "test",
     }).send({
       url,
       method: methodOf(init.method),

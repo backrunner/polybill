@@ -2,9 +2,12 @@ import {
   arrayField,
   assertProviderSubscriptionItems,
   assertSubscriptionIdentity,
+  epochSecondsToIso,
+  invalid,
   object,
   optionalString,
   stringField,
+  type ProviderContext,
   type ProviderSubscriptionSnapshot,
   type SubscriptionProvider,
 } from "@polybill/adapter-kit";
@@ -14,7 +17,6 @@ import {
   assertSubscriptionPausePolicy,
   assertSubscriptionItemChangePolicy,
   validateBillingInterval,
-  parseIsoDateTime,
   type SubscriptionItemChangePolicy,
   type SubscriptionPausePolicy,
   type SubscriptionStatus,
@@ -22,8 +24,9 @@ import {
 import { stripeRequest } from "./client.js";
 import { stripeResult } from "./result.js";
 import { completeStripeSubscription } from "./subscription-items.js";
+import { isManagedStripeObject, managedProvider, stripeManagedObject } from "./managed-scope.js";
 
-export const stripeSubscriptions: SubscriptionProvider = {
+export const stripeSubscriptions = {
   async create(context, input) {
     assertProviderSubscriptionItems(input.items);
     const body = new URLSearchParams({ customer: input.externalCustomerId });
@@ -73,7 +76,19 @@ export const stripeSubscriptions: SubscriptionProvider = {
       "GET",
       `/v1/subscriptions/${encodeURIComponent(externalId)}`,
     );
-    const complete = await completeStripeSubscription(context, current.json(), externalId);
+    const provider = context.connection.provider;
+    const currentObject =
+      provider === managedProvider
+        ? stripeManagedObject(context, current.json(), "stripe.subscription.read")
+        : object(current.json(), provider, "stripe.subscription.read");
+    if (provider === "stripe" && isManagedStripeObject(currentObject))
+      throw invalid("stripe", "stripe.subscription.read");
+    if (
+      currentObject.livemode !== undefined &&
+      currentObject.livemode !== (context.connection.environment === "live")
+    )
+      throw invalid(provider, "stripe.subscription.read");
+    const complete = await completeStripeSubscription(context, currentObject, externalId);
     const body = itemChangeBody(complete, input.items, input.policy);
     return stripeResult(
       context,
@@ -103,14 +118,22 @@ export const stripeSubscriptions: SubscriptionProvider = {
     return update(context, externalId, body);
   },
   async resume(context, externalId) {
+    const provider = context.connection.provider;
     const current = object(
       (
         await stripeRequest(context, "GET", `/v1/subscriptions/${encodeURIComponent(externalId)}`)
       ).json(),
-      "stripe",
+      provider,
       "stripe.subscription.read",
     );
-    assertSubscriptionIdentity(current.id, externalId, "stripe");
+    if (provider === "stripe" && isManagedStripeObject(current))
+      throw invalid("stripe", "stripe.subscription.read");
+    if (
+      current.livemode !== undefined &&
+      current.livemode !== (context.connection.environment === "live")
+    )
+      throw invalid(provider, "stripe.subscription.read");
+    assertSubscriptionIdentity(current.id, externalId, provider);
     if (current.status === "paused")
       return stripeResult(
         context,
@@ -164,7 +187,7 @@ export const stripeSubscriptions: SubscriptionProvider = {
           );
     return stripeResult(context, await decodeResponse(context, response.json(), externalId));
   },
-};
+} satisfies SubscriptionProvider;
 
 async function update(
   context: Parameters<NonNullable<SubscriptionProvider["get"]>>[0],
@@ -227,43 +250,64 @@ function itemChangeBody(
 }
 
 async function decodeResponse(
-  context: Parameters<typeof stripeRequest>[0],
+  context: ProviderContext,
   value: unknown,
   expectedId?: string,
 ): Promise<ProviderSubscriptionSnapshot> {
-  return decodeSubscription(await completeStripeSubscription(context, value, expectedId));
+  const provider = context.connection.provider;
+  const operation = "stripe.subscription.decode";
+  const root =
+    provider === managedProvider
+      ? stripeManagedObject(context, value, operation)
+      : object(value, provider, operation);
+  if (provider === "stripe" && isManagedStripeObject(root)) throw invalid("stripe", operation);
+  if (root.livemode !== undefined && root.livemode !== (context.connection.environment === "live"))
+    throw invalid(provider, operation);
+  return decodeSubscription(provider, await completeStripeSubscription(context, root, expectedId));
 }
 
-function decodeSubscription(value: unknown): ProviderSubscriptionSnapshot {
-  const root = object(value, "stripe", "stripe.subscription.decode");
-  const rawStatus = stringField(root, "status", "stripe", "stripe.subscription.decode");
-  const itemsRoot = object(root.items, "stripe", "stripe.subscription.decode");
-  const entries = arrayField(itemsRoot, "data", "stripe", "stripe.subscription.decode");
+function decodeSubscription(
+  provider: ProviderContext["connection"]["provider"],
+  value: unknown,
+): ProviderSubscriptionSnapshot {
+  const operation = "stripe.subscription.decode";
+  const root = object(value, provider, operation);
+  const rawStatus = stringField(root, "status", provider, operation);
+  const itemsRoot = object(root.items, provider, operation);
+  const entries = arrayField(itemsRoot, "data", provider, operation);
   const items = entries.map((entry) => {
-    const item = object(entry, "stripe", "stripe.subscription.decode");
-    const price = object(item.price, "stripe", "stripe.subscription.decode");
-    const quantity = item.quantity;
-    if (!Number.isSafeInteger(quantity) || Number(quantity) < 1)
-      throw new TypeError("Stripe subscription quantity is invalid");
+    const item = object(entry, provider, operation);
+    const price = object(item.price, provider, operation);
+    const recurring =
+      typeof price.recurring === "object" &&
+      price.recurring !== null &&
+      !Array.isArray(price.recurring)
+        ? object(price.recurring, provider, operation)
+        : undefined;
+    const metered = item.quantity === undefined && recurring?.usage_type === "metered";
+    const quantity = metered ? 1 : item.quantity;
+    if (!Number.isSafeInteger(quantity) || Number(quantity) < 1) throw invalid(provider, operation);
     return {
-      externalPriceId: stringField(price, "id", "stripe", "stripe.subscription.decode"),
+      externalPriceId: stringField(price, "id", provider, operation),
       quantity: Number(quantity),
-      ...timestamp(item.current_period_start, "currentPeriodStart"),
-      ...timestamp(item.current_period_end, "currentPeriodEnd"),
+      ...timestamp(item.current_period_start, "currentPeriodStart", provider),
+      ...timestamp(item.current_period_end, "currentPeriodEnd", provider),
     };
   });
   return {
-    externalId: stringField(root, "id", "stripe", "stripe.subscription.decode"),
-    externalCustomerId: stringField(root, "customer", "stripe", "stripe.subscription.decode"),
+    externalId: stringField(root, "id", provider, operation),
+    externalCustomerId: stringField(root, "customer", provider, operation),
     status: subscriptionStatus(rawStatus),
     items,
     ...timestamp(
-      root.current_period_start ?? commonPeriod(entries, "current_period_start"),
+      root.current_period_start ?? commonPeriod(entries, "current_period_start", provider),
       "currentPeriodStart",
+      provider,
     ),
     ...timestamp(
-      root.current_period_end ?? commonPeriod(entries, "current_period_end"),
+      root.current_period_end ?? commonPeriod(entries, "current_period_end", provider),
       "currentPeriodEnd",
+      provider,
     ),
     cancelAtPeriodEnd: root.cancel_at_period_end === true,
     ...(typeof root.cancel_at === "number" &&
@@ -272,21 +316,25 @@ function decodeSubscription(value: unknown): ProviderSubscriptionSnapshot {
       ? {
           scheduledChange: {
             kind: "cancel" as const,
-            effectiveAt: parseIsoDateTime(new Date(root.cancel_at * 1000).toISOString()),
+            effectiveAt: epochSecondsToIso(root.cancel_at, provider, operation),
           },
         }
       : {}),
-    ...collectionPause(root.pause_collection),
+    ...collectionPause(root.pause_collection, provider),
     ...(typeof root.trial_end === "number"
-      ? { trialEnd: parseIsoDateTime(new Date(root.trial_end * 1000).toISOString()) }
+      ? { trialEnd: epochSecondsToIso(root.trial_end, provider, operation) }
       : {}),
     rawStatus,
   };
 }
 
-function commonPeriod(entries: readonly unknown[], field: string): unknown {
+function commonPeriod(
+  entries: readonly unknown[],
+  field: string,
+  provider: ProviderContext["connection"]["provider"],
+): unknown {
   const values = entries.map(
-    (entry) => object(entry, "stripe", "stripe.subscription.decode")[field],
+    (entry) => object(entry, provider, "stripe.subscription.decode")[field],
   );
   return values.length > 0 && values.every((value) => value === values[0]) ? values[0] : undefined;
 }
@@ -330,7 +378,12 @@ function stripePauseBehavior(policy: SubscriptionPausePolicy): string {
   if (policy.invoiceBehavior === "void") return "void";
   if (policy.invoiceBehavior === "keep_draft") return "keep_as_draft";
   if (policy.invoiceBehavior === "mark_uncollectible") return "mark_uncollectible";
-  throw new TypeError("Stripe stop-billing pause is unsupported");
+  throw new PolybillError("Stripe stop-billing pause is unsupported", {
+    code: "unsupported_capability",
+    operation: "stripe.subscription.pause",
+    provider: "stripe",
+    retryable: false,
+  });
 }
 
 function policyUnsupported(
@@ -357,9 +410,13 @@ function subscriptionStatus(value: string): SubscriptionStatus | "unknown" {
   return "unknown";
 }
 
-function collectionPause(value: unknown): Pick<ProviderSubscriptionSnapshot, "collectionPause"> {
+function collectionPause(
+  value: unknown,
+  provider: ProviderContext["connection"]["provider"],
+): Pick<ProviderSubscriptionSnapshot, "collectionPause"> {
   if (value === null || value === undefined) return {};
-  const root = object(value, "stripe", "stripe.subscription.decode");
+  const operation = "stripe.subscription.decode";
+  const root = object(value, provider, operation);
   const behavior = optionalString(root, "behavior");
   const invoiceBehavior = behavior === "keep_as_draft" ? "keep_draft" : behavior;
   if (
@@ -367,20 +424,24 @@ function collectionPause(value: unknown): Pick<ProviderSubscriptionSnapshot, "co
     invoiceBehavior !== "keep_draft" &&
     invoiceBehavior !== "mark_uncollectible"
   )
-    throw new TypeError("Unknown Stripe collection pause behavior");
+    throw invalid(provider, operation);
   return {
     collectionPause: {
       invoiceBehavior,
       ...(typeof root.resumes_at === "number"
-        ? { resumesAt: parseIsoDateTime(new Date(root.resumes_at * 1000).toISOString()) }
+        ? { resumesAt: epochSecondsToIso(root.resumes_at, provider, operation) }
         : {}),
     },
   };
 }
 
-function timestamp(value: unknown, key: "currentPeriodStart" | "currentPeriodEnd") {
-  return typeof value === "number" && Number.isSafeInteger(value)
-    ? { [key]: parseIsoDateTime(new Date(value * 1000).toISOString()) }
+function timestamp(
+  value: unknown,
+  key: "currentPeriodStart" | "currentPeriodEnd",
+  provider: ProviderContext["connection"]["provider"],
+) {
+  return value !== undefined && value !== null
+    ? { [key]: epochSecondsToIso(value, provider, "stripe.subscription.decode") }
     : {};
 }
 

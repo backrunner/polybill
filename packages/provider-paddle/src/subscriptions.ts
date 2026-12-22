@@ -2,6 +2,7 @@ import {
   arrayField,
   assertSubscriptionIdentity,
   assertProviderSubscriptionItems,
+  invalid,
   object,
   subscriptionUnsupported,
   optionalString,
@@ -26,26 +27,31 @@ import { paddleResult } from "./result.js";
 export const paddleSubscriptions: SubscriptionProvider = {
   async resumeWithPolicy(context, externalId, policy) {
     if (policy.billingPeriod !== "continue_current" && policy.billingPeriod !== "restart")
-      throw new TypeError("Invalid resume billing-period policy");
-    return paddleResult(
-      context,
-      decode(
-        (
-          await paddleRequest(
-            context,
-            "POST",
-            `/subscriptions/${encodeURIComponent(externalId)}/resume`,
-            {
-              effective_from: "immediately",
-              on_resume:
-                policy.billingPeriod === "continue_current"
-                  ? "continue_existing_billing_period"
-                  : "start_new_billing_period",
-            },
-          )
-        ).json(),
-      ),
+      throw new PolybillError("Invalid resume billing-period policy", {
+        code: "invalid_request",
+        operation: "paddle.subscription.resume",
+        provider: "paddle",
+        connectionId: context.connection.id,
+        retryable: false,
+      });
+    const snapshot = decode(
+      (
+        await paddleRequest(
+          context,
+          "POST",
+          `/subscriptions/${encodeURIComponent(externalId)}/resume`,
+          {
+            effective_from: "immediately",
+            on_resume:
+              policy.billingPeriod === "continue_current"
+                ? "continue_existing_billing_period"
+                : "start_new_billing_period",
+          },
+        )
+      ).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "paddle");
+    return paddleResult(context, snapshot);
   },
   async setTrialEnd(context, externalId, end) {
     if (end !== "now") {
@@ -79,19 +85,18 @@ export const paddleSubscriptions: SubscriptionProvider = {
           "paddle",
           "Immediate trial activation requires automatic collection",
         );
-      return paddleResult(
-        context,
-        decode(
-          (
-            await paddleRequest(
-              context,
-              "POST",
-              `/subscriptions/${encodeURIComponent(externalId)}/activate`,
-              {},
-            )
-          ).json(),
-        ),
+      const snapshot = decode(
+        (
+          await paddleRequest(
+            context,
+            "POST",
+            `/subscriptions/${encodeURIComponent(externalId)}/activate`,
+            {},
+          )
+        ).json(),
       );
+      assertSubscriptionIdentity(snapshot.externalId, externalId, "paddle");
+      return paddleResult(context, snapshot);
     }
     return update(context, externalId, {
       next_billed_at: end,
@@ -101,7 +106,14 @@ export const paddleSubscriptions: SubscriptionProvider = {
   async clearScheduledChange(context, externalId, kind) {
     if (kind === "items")
       throw subscriptionUnsupported("paddle", "Paddle item updates are immediate");
-    if (kind !== "cancel" && kind !== "pause") throw new TypeError("Invalid scheduled change");
+    if (kind !== "cancel" && kind !== "pause")
+      throw new PolybillError("Invalid scheduled change", {
+        code: "invalid_request",
+        operation: "paddle.subscription.clear_scheduled_change",
+        provider: "paddle",
+        connectionId: context.connection.id,
+        retryable: false,
+      });
     const current = object(
       object(
         (
@@ -126,14 +138,13 @@ export const paddleSubscriptions: SubscriptionProvider = {
     return update(context, externalId, { scheduled_change: null });
   },
   async get(context, externalId) {
-    return paddleResult(
-      context,
-      decode(
-        (
-          await paddleRequest(context, "GET", `/subscriptions/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await paddleRequest(context, "GET", `/subscriptions/${encodeURIComponent(externalId)}`)
+      ).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "paddle");
+    return paddleResult(context, snapshot);
   },
   async changeItems(context, externalId, input) {
     assertProviderSubscriptionItems(input.items);
@@ -150,55 +161,51 @@ export const paddleSubscriptions: SubscriptionProvider = {
   async pause(context, externalId, policy) {
     assertSubscriptionPausePolicy(policy, context.clock.now());
     assertPause(context.connection.id, policy);
-    return paddleResult(
-      context,
-      decode(
-        (
-          await paddleRequest(
-            context,
-            "POST",
-            `/subscriptions/${encodeURIComponent(externalId)}/pause`,
-            {
-              effective_from:
-                policy.timing === "immediately" ? "immediately" : "next_billing_period",
-              ...(policy.resumesAt === undefined ? {} : { resume_at: policy.resumesAt }),
-            },
-          )
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await paddleRequest(
+          context,
+          "POST",
+          `/subscriptions/${encodeURIComponent(externalId)}/pause`,
+          {
+            effective_from: policy.timing === "immediately" ? "immediately" : "next_billing_period",
+            ...(policy.resumesAt === undefined ? {} : { resume_at: policy.resumesAt }),
+          },
+        )
+      ).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "paddle");
+    return paddleResult(context, snapshot);
   },
   async resume(context, externalId) {
-    return paddleResult(
-      context,
-      decode(
-        (
-          await paddleRequest(
-            context,
-            "POST",
-            `/subscriptions/${encodeURIComponent(externalId)}/resume`,
-            { effective_from: "immediately", on_resume: "start_new_billing_period" },
-          )
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await paddleRequest(
+          context,
+          "POST",
+          `/subscriptions/${encodeURIComponent(externalId)}/resume`,
+          { effective_from: "immediately", on_resume: "start_new_billing_period" },
+        )
+      ).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "paddle");
+    return paddleResult(context, snapshot);
   },
   async cancel(context, externalId, timing) {
-    return paddleResult(
-      context,
-      decode(
-        (
-          await paddleRequest(
-            context,
-            "POST",
-            `/subscriptions/${encodeURIComponent(externalId)}/cancel`,
-            {
-              effective_from: timing === "immediately" ? "immediately" : "next_billing_period",
-            },
-          )
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await paddleRequest(
+          context,
+          "POST",
+          `/subscriptions/${encodeURIComponent(externalId)}/cancel`,
+          {
+            effective_from: timing === "immediately" ? "immediately" : "next_billing_period",
+          },
+        )
+      ).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "paddle");
+    return paddleResult(context, snapshot);
   },
 };
 
@@ -207,19 +214,18 @@ async function update(
   externalId: string,
   body: unknown,
 ) {
-  return paddleResult(
-    context,
-    decode(
-      (
-        await paddleRequest(
-          context,
-          "PATCH",
-          `/subscriptions/${encodeURIComponent(externalId)}`,
-          body,
-        )
-      ).json(),
-    ),
+  const snapshot = decode(
+    (
+      await paddleRequest(
+        context,
+        "PATCH",
+        `/subscriptions/${encodeURIComponent(externalId)}`,
+        body,
+      )
+    ).json(),
   );
+  assertSubscriptionIdentity(snapshot.externalId, externalId, "paddle");
+  return paddleResult(context, snapshot);
 }
 
 function assertItemChange(connectionId: ConnectionId, policy: SubscriptionItemChangePolicy): void {
@@ -276,16 +282,21 @@ function decode(value: unknown): ProviderSubscriptionSnapshot {
         : scheduled.action === "pause"
           ? optionalString(scheduled, "resume_at")
           : undefined;
+  const rawItems = arrayField(data, "items", "paddle", "paddle.subscription.decode").map((entry) =>
+    object(entry, "paddle", "paddle.subscription.decode"),
+  );
+  const activeItems = rawItems.filter((item) => item.status !== "inactive");
+  // Paddle marks all items inactive on paused/canceled subscriptions; retain them when none are active.
+  const selectedItems = activeItems.length > 0 ? activeItems : rawItems;
   return {
     externalId: stringField(data, "id", "paddle", "paddle.subscription.decode"),
     externalCustomerId: stringField(data, "customer_id", "paddle", "paddle.subscription.decode"),
     status: status(rawStatus),
-    items: arrayField(data, "items", "paddle", "paddle.subscription.decode").map((entry) => {
-      const item = object(entry, "paddle", "paddle.subscription.decode");
+    items: selectedItems.map((item) => {
       const price = object(item.price, "paddle", "paddle.subscription.decode");
       const quantity = item.quantity;
       if (!Number.isSafeInteger(quantity) || Number(quantity) < 1)
-        throw new TypeError("Paddle subscription quantity is invalid");
+        throw invalid("paddle", "paddle.subscription.decode");
       return {
         externalPriceId: stringField(price, "id", "paddle", "paddle.subscription.decode"),
         quantity: Number(quantity),
@@ -315,7 +326,7 @@ function decodeScheduled(
 ): NonNullable<ProviderSubscriptionSnapshot["scheduledChange"]> {
   const kind = value.action;
   if (kind !== "cancel" && kind !== "pause" && kind !== "resume")
-    throw new TypeError("Unknown Paddle scheduled action");
+    throw invalid("paddle", "paddle.subscription.decode");
   return {
     kind,
     effectiveAt: parseIsoDateTime(

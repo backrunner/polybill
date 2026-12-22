@@ -15,14 +15,22 @@ import { PolybillError, parseIsoDateTime } from "@polybill/core";
 export const waffoWebhooks: WebhookProvider = {
   async verify(input) {
     const header = input.headers.get("x-waffo-signature");
-    if (header === null) throw signatureError("waffo");
+    if (header === null || input.secret.active.length === 0) throw signatureError("waffo");
     const parts = header.split(",").map((part) => part.trim());
     const timestampText = parts.find((part) => part.startsWith("t="))?.slice(2);
-    const signature = parts.find((part) => part.startsWith("v1="))?.slice(3);
-    if (timestampText === undefined || signature === undefined) throw signatureError("waffo");
+    const signatures = parts
+      .filter((part) => part.startsWith("v1="))
+      .map((part) => part.slice(3))
+      .filter((sig) => sig.length > 0);
+    if (timestampText === undefined || signatures.length === 0) throw signatureError("waffo");
     const timestamp = Number(timestampText);
     const age = Date.parse(input.now) - timestamp;
-    if (!Number.isSafeInteger(timestamp) || age > 45 * 60 * 1000 || age < -60 * 1000)
+    if (
+      !Number.isSafeInteger(timestamp) ||
+      !Number.isFinite(age) ||
+      age > 45 * 60 * 1000 ||
+      age < -60 * 1000
+    )
       throw new PolybillError("Waffo webhook timestamp is outside the accepted tolerance", {
         code: "replay_rejected",
         operation: "webhook.verify",
@@ -30,11 +38,12 @@ export const waffoWebhooks: WebhookProvider = {
         retryable: false,
       });
     const message = joinBytes(utf8(`${timestampText}.`), input.rawBody);
-    const active = await verifyRsaSha256(input.secret.active, message, signature);
+    const active = await matchesRsa(input.secret.active, message, signatures);
     const previous =
       !active &&
       input.secret.previous !== undefined &&
-      (await verifyRsaSha256(input.secret.previous, message, signature));
+      input.secret.previous.length > 0 &&
+      (await matchesRsa(input.secret.previous, message, signatures));
     if (!active && !previous) throw signatureError("waffo");
     const root = decodeRoot(input.rawBody);
     const mode = stringField(root, "mode", "waffo", "waffo.webhook.decode");
@@ -42,6 +51,7 @@ export const waffoWebhooks: WebhookProvider = {
     const headerEnvironment = input.headers.get("x-environment");
     if (headerEnvironment !== null && headerEnvironment !== mode) throw signatureError("waffo");
     const id = stringField(root, "id", "waffo", "waffo.webhook.decode");
+    if (id.length === 0) throw signatureError("waffo");
     const keyId = active ? input.secret.activeKeyId : input.secret.previousKeyId;
     return {
       provider: "waffo",
@@ -54,6 +64,7 @@ export const waffoWebhooks: WebhookProvider = {
     };
   },
   decode(event) {
+    if (event.provider !== "waffo") throw signatureError("waffo");
     const root = decodeRoot(event.rawBody);
     const payload = object(root.data, "waffo", "waffo.webhook.decode");
     const type = stringField(root, "eventType", "waffo", "waffo.webhook.decode");
@@ -61,7 +72,7 @@ export const waffoWebhooks: WebhookProvider = {
     const externalId =
       type.startsWith("subscription.") && type !== "subscription.payment_succeeded"
         ? order
-        : stringField(root, "eventId", "waffo", "waffo.webhook.decode");
+        : optionalString(root, "eventId");
     return {
       type,
       externalIds: {
@@ -74,6 +85,7 @@ export const waffoWebhooks: WebhookProvider = {
     };
   },
   async map(event, context) {
+    if (context.connection.provider !== "waffo") throw signatureError("waffo");
     const mapping = mappingFor(event.type);
     const externalId = event.externalIds.object;
     if (mapping === undefined || externalId === undefined)
@@ -103,6 +115,16 @@ export const waffoWebhooks: WebhookProvider = {
     ];
   },
 };
+
+async function matchesRsa(
+  publicKey: string,
+  message: Uint8Array,
+  signatures: readonly string[],
+): Promise<boolean> {
+  for (const signature of signatures)
+    if (await verifyRsaSha256(publicKey, message, signature)) return true;
+  return false;
+}
 
 function decodeRoot(raw: Uint8Array) {
   let value: unknown;

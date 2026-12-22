@@ -1,4 +1,5 @@
 import {
+  invalid,
   object,
   stringField,
   type ProviderRefundSnapshot,
@@ -24,26 +25,26 @@ export const paddleRefunds: RefundProvider = {
       transaction_id: input.externalPaymentId,
       reason: input.reason ?? "Requested through Polybill",
     };
-    return paddleResult(
-      context,
-      decode((await paddleRequest(context, "POST", "/adjustments", body)).json()),
-    );
+    const snapshot = decode((await paddleRequest(context, "POST", "/adjustments", body)).json());
+    if (snapshot.externalPaymentId !== input.externalPaymentId)
+      throw invalid("paddle", "paddle.refund.create");
+    return paddleResult(context, snapshot);
   },
   async get(context, externalId) {
-    return paddleResult(
-      context,
-      decode(
-        (
-          await paddleRequest(context, "GET", `/adjustments/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await paddleRequest(context, "GET", `/adjustments/${encodeURIComponent(externalId)}`)
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("paddle", "paddle.refund.read");
+    return paddleResult(context, snapshot);
   },
 };
 
 function decode(value: unknown): ProviderRefundSnapshot {
   const root = object(value, "paddle", "paddle.refund.decode");
   const data = object(root.data, "paddle", "paddle.refund.decode");
+  if (data.action !== "refund") throw invalid("paddle", "paddle.refund.decode");
   const totals = object(data.totals, "paddle", "paddle.refund.decode");
   const rawStatus = stringField(data, "status", "paddle", "paddle.refund.decode");
   return {
@@ -68,6 +69,6 @@ function decode(value: unknown): ProviderRefundSnapshot {
 }
 
 function minor(value: string): bigint {
-  if (!/^(0|[1-9][0-9]*)$/.test(value)) throw new TypeError("Paddle amount is invalid");
+  if (!/^(0|[1-9][0-9]*)$/.test(value)) throw invalid("paddle", "paddle.refund.decode");
   return BigInt(value);
 }

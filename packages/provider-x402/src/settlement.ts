@@ -6,7 +6,7 @@ import {
   type PaymentSettledNotify,
 } from "x402-paysdk/merchant";
 import { InjectedMerchantClient } from "./client.js";
-import { assertX402Options, type X402AdapterOptions } from "./config.js";
+import { assertX402Environment, assertX402Options, type X402AdapterOptions } from "./config.js";
 
 export interface ExpectedX402Settlement {
   readonly refId: string;
@@ -37,6 +37,15 @@ export async function verifyX402Settlement(
   expected: ExpectedX402Settlement,
 ): Promise<X402SettlementResult> {
   assertX402Options(options);
+  if (context.connection.provider !== "x402")
+    throw new PolybillError("x402 settlement verification requires an x402 connection", {
+      code: "invalid_request",
+      operation: "x402.settlement.verify",
+      provider: "x402",
+      connectionId: context.connection.id,
+      retryable: false,
+    });
+  assertX402Environment(options, context.connection.environment, "x402.settlement.verify");
   assertNotifyTuple(context, options, notify, expected);
   if (notify.signedReceipt === undefined || notify.receipt === undefined)
     return { status: "provisional", reason: "receipt_missing", txHash: notify.txHash };
@@ -103,6 +112,9 @@ function assertNotifyTuple(
   expected: ExpectedX402Settlement,
 ): void {
   if (
+    notify.event !== "payment.settled" ||
+    (options.expectedMerchantId !== undefined &&
+      notify.merchantId !== options.expectedMerchantId) ||
     notify.refId !== expected.refId ||
     (notify.invoiceId !== undefined && notify.invoiceId !== expected.orderId) ||
     notify.payTo.toLowerCase() !== options.payTo.toLowerCase() ||

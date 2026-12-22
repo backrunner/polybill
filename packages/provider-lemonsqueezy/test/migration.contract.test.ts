@@ -18,12 +18,16 @@ describe("Lemon Squeezy migration source", () => {
       {
         method: "GET",
         url: "https://api.lemonsqueezy.com/v1/customers?page%5Bnumber%5D=1&page%5Bsize%5D=100",
-        response: Response.json(page([{ type: "customers", id: "1", attributes: {} }], 1, 2)),
+        response: Response.json(
+          page([{ type: "customers", id: "1", attributes: { test_mode: true } }], 1, 2),
+        ),
       },
       {
         method: "GET",
         url: "https://api.lemonsqueezy.com/v1/customers?page%5Bnumber%5D=2&page%5Bsize%5D=100",
-        response: Response.json(page([{ type: "customers", id: "2", attributes: {} }], 2, 2)),
+        response: Response.json(
+          page([{ type: "customers", id: "2", attributes: { test_mode: true } }], 2, 2),
+        ),
       },
     ]);
     const source = createLemonSqueezyAdapter().migration;
@@ -33,7 +37,9 @@ describe("Lemon Squeezy migration source", () => {
     expect(first).toMatchObject({ items: [{ id: "1" }], nextCursor: "2" });
     await expect(
       source.scan(context(scripted.fetch), "customer", first.nextCursor),
-    ).resolves.toEqual({ items: [{ type: "customers", id: "2", attributes: {} }] });
+    ).resolves.toEqual({
+      items: [{ type: "customers", id: "2", attributes: { test_mode: true } }],
+    });
     await expect(source.scan(context(scripted.fetch), "payment_method")).rejects.toMatchObject({
       code: "unsupported_capability",
     });

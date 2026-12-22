@@ -56,7 +56,9 @@ export function providerSlug(name: ProviderName): string {
 export function providerName(slug: string): ProviderName | undefined {
   switch (slug) {
     case "stripe":
-      return "stripe";
+    case "stripe-managed-payments":
+    case "fastspring":
+      return slug;
     case "dodo":
       return "dodo";
     case "polar":

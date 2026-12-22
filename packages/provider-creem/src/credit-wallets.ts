@@ -2,6 +2,7 @@ import {
   arrayField,
   invalid,
   object,
+  optionalString,
   providerIdempotencyKey,
   stringField,
   type CreditWalletProvider,
@@ -33,7 +34,17 @@ export const creemCreditWallets: CreditWalletProvider = {
     } catch (error) {
       if (error instanceof PolybillError && error.code === "conflict") {
         const existing = await findAccount(context, externalCustomerId, name);
-        if (existing !== undefined) return existing;
+        if (existing !== undefined) {
+          if (existing.unit !== unit)
+            throw new PolybillError("Existing Creem credit wallet has a different unit", {
+              code: "conflict",
+              operation: "creem.credit_wallet.create_account",
+              provider: "creem",
+              connectionId: context.connection.id,
+              retryable: false,
+            });
+          return existing;
+        }
       }
       throw error;
     }
@@ -64,8 +75,16 @@ export const creemCreditWallets: CreditWalletProvider = {
       throw invalid("creem", operation);
     const matching = arrayField(payload, "data", "creem", operation)
       .map((entry) => object(entry, "creem", operation))
-      .filter((entry) => stringField(entry, "idempotency_key", "creem", operation) === key);
+      .filter((entry) => optionalString(entry, "idempotency_key") === key);
     if (matching.length > 1) throw invalid("creem", operation);
+    if (matching[0] === undefined && payload.has_more)
+      throw new PolybillError("Creem credit transaction list was truncated during recovery", {
+        code: "outcome_unknown",
+        operation: "creem.credit_wallet.recover",
+        provider: "creem",
+        connectionId: context.connection.id,
+        retryable: true,
+      });
     return matching[0] === undefined
       ? undefined
       : decodeTransaction(matching[0], account, expected);

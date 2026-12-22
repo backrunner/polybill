@@ -1,8 +1,11 @@
 import {
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   stringField,
   type CustomerProvider,
+  type ProviderContext,
   type ProviderCustomerSnapshot,
 } from "@polybill/adapter-kit";
 import { stripeRequest } from "./client.js";
@@ -14,43 +17,43 @@ export const stripeCustomers: CustomerProvider = {
     body.set("metadata[polybill_customer_id]", input.externalReference);
     return stripeResult(
       context,
-      decodeCustomer((await stripeRequest(context, "POST", "/v1/customers", body)).json()),
+      decodeCustomer(context, (await stripeRequest(context, "POST", "/v1/customers", body)).json()),
     );
   },
   async get(context, externalId) {
-    return stripeResult(
+    const snapshot = decodeCustomer(
       context,
-      decodeCustomer(
-        (
-          await stripeRequest(context, "GET", `/v1/customers/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+      (
+        await stripeRequest(context, "GET", `/v1/customers/${encodeURIComponent(externalId)}`)
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("stripe", "stripe.customer.read");
+    return stripeResult(context, snapshot);
   },
   async update(context, externalId, input) {
-    return stripeResult(
+    const snapshot = decodeCustomer(
       context,
-      decodeCustomer(
-        (
-          await stripeRequest(
-            context,
-            "POST",
-            `/v1/customers/${encodeURIComponent(externalId)}`,
-            customerBody(input),
-          )
-        ).json(),
-      ),
+      (
+        await stripeRequest(
+          context,
+          "POST",
+          `/v1/customers/${encodeURIComponent(externalId)}`,
+          customerBody(input),
+        )
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("stripe", "stripe.customer.update");
+    return stripeResult(context, snapshot);
   },
   async tombstone(context, externalId) {
-    return stripeResult(
+    const snapshot = decodeCustomer(
       context,
-      decodeCustomer(
-        (
-          await stripeRequest(context, "DELETE", `/v1/customers/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+      (
+        await stripeRequest(context, "DELETE", `/v1/customers/${encodeURIComponent(externalId)}`)
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("stripe", "stripe.customer.tombstone");
+    return stripeResult(context, snapshot);
   },
   async portal(context, externalId, returnUrl) {
     const root = object(
@@ -65,9 +68,18 @@ export const stripeCustomers: CustomerProvider = {
       "stripe",
       "stripe.portal.decode",
     );
+    if (
+      root.livemode !== undefined &&
+      root.livemode !== (context.connection.environment === "live")
+    )
+      throw invalid("stripe", "stripe.portal.decode");
     return stripeResult(context, {
       externalId,
-      url: stringField(root, "url", "stripe", "stripe.portal.decode"),
+      url: assertHostedHttpsUrl(
+        stringField(root, "url", "stripe", "stripe.portal.decode"),
+        "stripe",
+        "stripe.portal.decode",
+      ),
     });
   },
 };
@@ -85,8 +97,10 @@ function customerBody(input: {
   return body;
 }
 
-function decodeCustomer(value: unknown): ProviderCustomerSnapshot {
+function decodeCustomer(context: ProviderContext, value: unknown): ProviderCustomerSnapshot {
   const root = object(value, "stripe", "stripe.customer.decode");
+  if (root.livemode !== undefined && root.livemode !== (context.connection.environment === "live"))
+    throw invalid("stripe", "stripe.customer.decode");
   const deleted = root.deleted;
   const email = optionalString(root, "email");
   const name = optionalString(root, "name");

@@ -46,3 +46,7 @@ export function createStripeAdapter(): ProviderAdapter {
 }
 
 export { STRIPE_API_VERSION } from "./client.js";
+export {
+  createStripeManagedPaymentsAdapter,
+  readStripeManagedPayment,
+} from "./managed-payments.js";

@@ -65,6 +65,7 @@ function portalSession(
       url.pathname.replace(/\/$/u, "") !== `/consumer/portal/store/${storeId}` ||
       url.username !== "" ||
       url.password !== "" ||
+      url.search !== "" ||
       url.hash !== "" ||
       Date.parse(expiresAt) <= Date.parse(context.clock.now())
     )

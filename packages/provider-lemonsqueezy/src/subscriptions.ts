@@ -1,4 +1,5 @@
 import {
+  invalid,
   object,
   assertSubscriptionIdentity,
   positiveSubscriptionQuantity,
@@ -6,6 +7,7 @@ import {
   subscriptionUnsupported,
   optionalString,
   stringField,
+  type ProviderContext,
   type ProviderSubscriptionSnapshot,
   type SubscriptionProvider,
 } from "@polybill/adapter-kit";
@@ -35,11 +37,17 @@ export const lemonSubscriptions: SubscriptionProvider = {
       !/^[1-9][0-9]*$/.test(item.externalPriceId) ||
       !Number.isSafeInteger(Number(item.externalPriceId))
     )
-      throw new TypeError("Invalid Lemon Squeezy variant ID");
+      throw new PolybillError("Invalid Lemon Squeezy variant ID", {
+        code: "invalid_request",
+        operation: "lemonSqueezy.subscription.change_items",
+        provider: "lemonSqueezy",
+        connectionId: context.connection.id,
+        retryable: false,
+      });
     const raw = (await lemonRequest(context, "GET", path(externalId))).json();
     const current = attributes(raw);
     assertServerMutation(current);
-    const snapshot = decode(raw);
+    const snapshot = decode(context, raw);
     assertSubscriptionIdentity(snapshot.externalId, externalId, "lemonSqueezy");
     const flags = {
       invoice_immediately: input.policy.proration === "prorate_immediately",
@@ -77,10 +85,12 @@ export const lemonSubscriptions: SubscriptionProvider = {
         attributes: { quantity: item.quantity, ...flags },
       },
     });
-    return lemonResult(
+    const refreshed = decode(
       context,
-      decode((await lemonRequest(context, "GET", path(externalId))).json()),
+      (await lemonRequest(context, "GET", path(externalId))).json(),
     );
+    assertSubscriptionIdentity(refreshed.externalId, externalId, "lemonSqueezy");
+    return lemonResult(context, refreshed);
   },
   async clearScheduledChange(context, externalId, kind) {
     if (kind !== "cancel")
@@ -97,10 +107,9 @@ export const lemonSubscriptions: SubscriptionProvider = {
     });
   },
   async get(context, externalId) {
-    return lemonResult(
-      context,
-      decode((await lemonRequest(context, "GET", path(externalId))).json()),
-    );
+    const snapshot = decode(context, (await lemonRequest(context, "GET", path(externalId))).json());
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "lemonSqueezy");
+    return lemonResult(context, snapshot);
   },
   async pause(context, externalId, policy) {
     assertSubscriptionPausePolicy(policy, context.clock.now());
@@ -124,10 +133,12 @@ export const lemonSubscriptions: SubscriptionProvider = {
         connectionId: context.connection.id,
         retryable: false,
       });
-    return lemonResult(
+    const snapshot = decode(
       context,
-      decode((await lemonRequest(context, "DELETE", path(externalId))).json()),
+      (await lemonRequest(context, "DELETE", path(externalId))).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "lemonSqueezy");
+    return lemonResult(context, snapshot);
   },
 };
 
@@ -146,12 +157,12 @@ function assertPausePolicy(connectionId: ConnectionId, policy: SubscriptionPause
 }
 
 async function update(
-  context: Parameters<NonNullable<SubscriptionProvider["get"]>>[0],
+  context: ProviderContext,
   externalId: string,
   changes: Readonly<Record<string, unknown>>,
 ) {
   const current = (await lemonRequest(context, "GET", path(externalId))).json();
-  assertSubscriptionIdentity(decode(current).externalId, externalId, "lemonSqueezy");
+  assertSubscriptionIdentity(decode(context, current).externalId, externalId, "lemonSqueezy");
   assertServerMutation(attributes(current));
   const response = (
     await lemonRequest(context, "PATCH", path(externalId), {
@@ -165,19 +176,28 @@ async function update(
       provider: "lemonSqueezy",
       retryable: false,
     });
-  return lemonResult(context, decode(response));
+  const updated = decode(context, response);
+  assertSubscriptionIdentity(updated.externalId, externalId, "lemonSqueezy");
+  return lemonResult(context, updated);
 }
 
-function decode(value: unknown): ProviderSubscriptionSnapshot {
+function decode(context: ProviderContext, value: unknown): ProviderSubscriptionSnapshot {
   const data = object(
     object(value, "lemonSqueezy", "lemonSqueezy.subscription.decode").data,
     "lemonSqueezy",
     "lemonSqueezy.subscription.decode",
   );
   const root = object(data.attributes, "lemonSqueezy", "lemonSqueezy.subscription.decode");
+  if (root.test_mode !== (context.connection.environment === "test"))
+    throw invalid("lemonSqueezy", "lemonSqueezy.subscription.decode");
   const rawStatus = stringField(root, "status", "lemonSqueezy", "lemonSqueezy.subscription.decode");
   const renewsAt = optionalString(root, "renews_at");
   const endsAt = optionalString(root, "ends_at");
+  const parsedEndsAt = endsAt === undefined ? undefined : parseIsoDateTime(endsAt);
+  const stillActiveCancelled =
+    rawStatus === "cancelled" &&
+    parsedEndsAt !== undefined &&
+    Date.parse(parsedEndsAt) > Date.parse(context.clock.now());
   const first =
     root.first_subscription_item == null
       ? undefined
@@ -193,12 +213,12 @@ function decode(value: unknown): ProviderSubscriptionSnapshot {
       : object(root.pause, "lemonSqueezy", "lemonSqueezy.subscription.decode");
   const pauseMode = pause?.mode;
   if (pause !== undefined && pauseMode !== "void" && pauseMode !== "free")
-    throw new TypeError("Unknown Lemon Squeezy pause mode");
+    throw invalid("lemonSqueezy", "lemonSqueezy.subscription.decode");
   const resumes = pause === undefined ? undefined : optionalString(pause, "resumes_at");
   return {
     externalId: stringField(data, "id", "lemonSqueezy", "lemonSqueezy.subscription.decode"),
     externalCustomerId: externalIdValue(root.customer_id),
-    status: status(rawStatus, endsAt),
+    status: status(rawStatus, stillActiveCancelled),
     items: [
       {
         externalPriceId: externalIdValue(root.variant_id),
@@ -206,12 +226,12 @@ function decode(value: unknown): ProviderSubscriptionSnapshot {
       },
     ],
     ...(renewsAt === undefined ? {} : { currentPeriodEnd: parseIsoDateTime(renewsAt) }),
-    ...(renewsAt === undefined && endsAt !== undefined
-      ? { currentPeriodEnd: parseIsoDateTime(endsAt) }
+    ...(renewsAt === undefined && parsedEndsAt !== undefined
+      ? { currentPeriodEnd: parsedEndsAt }
       : {}),
-    cancelAtPeriodEnd: rawStatus === "cancelled" && endsAt !== undefined,
-    ...(rawStatus === "cancelled" && endsAt !== undefined
-      ? { scheduledChange: { kind: "cancel" as const, effectiveAt: parseIsoDateTime(endsAt) } }
+    cancelAtPeriodEnd: stillActiveCancelled,
+    ...(stillActiveCancelled && parsedEndsAt !== undefined
+      ? { scheduledChange: { kind: "cancel" as const, effectiveAt: parsedEndsAt } }
       : {}),
     ...(trial === undefined ? {} : { trialEnd: parseIsoDateTime(trial) }),
     ...(pauseMode !== "void" && pauseMode !== "free"
@@ -250,12 +270,12 @@ function externalIdValue(value: unknown): string {
     (typeof value === "string" && value.length > 0)
   )
     return String(value);
-  throw new TypeError("Invalid Lemon Squeezy resource ID");
+  throw invalid("lemonSqueezy", "lemonSqueezy.subscription.decode");
 }
 
-function status(value: string, endsAt: string | undefined): SubscriptionStatus | "unknown" {
+function status(value: string, stillActiveCancelled: boolean): SubscriptionStatus | "unknown" {
   if (value === "on_trial") return "trialing";
-  if (value === "cancelled" && endsAt !== undefined) return "active";
+  if (stillActiveCancelled) return "active";
   if (value === "cancelled" || value === "expired") return "canceled";
   if (["active", "paused", "past_due", "unpaid"].includes(value))
     return value as SubscriptionStatus;

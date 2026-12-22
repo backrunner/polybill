@@ -1,23 +1,36 @@
-import type {
-  CheckoutProvider,
-  ProviderCheckoutSnapshot,
-  ProviderContext,
-  ProviderOperationResult,
+import {
+  epochSecondsToIso,
+  invalid,
+  type CheckoutProvider,
+  type ProviderCheckoutSnapshot,
+  type ProviderContext,
+  type ProviderOperationResult,
 } from "@polybill/adapter-kit";
-import { PolybillError, parseIsoDateTime } from "@polybill/core";
+import { PolybillError } from "@polybill/core";
 import { createPaymentRef, getRef, listRefs } from "x402-paysdk/merchant";
 import { InjectedMerchantClient } from "./client.js";
-import type { X402AdapterOptions } from "./config.js";
+import { assertX402Environment, assertX402RefUrl, type X402AdapterOptions } from "./config.js";
 import { decodePaymentRef, decodePaymentRefSnapshot, decodeRefList } from "./refs-codec.js";
 
 export function createX402Checkout(options: X402AdapterOptions): CheckoutProvider {
   return {
     async create(context, command) {
+      assertX402Environment(options, context.connection.environment, "x402.checkout.create");
+      if (command.discount !== undefined)
+        throw unsupported(context, "x402 does not support canonical checkout discounts");
       if (command.total.currency !== options.settlement.pricingCurrency)
         throw unsupported(
           context,
           "x402 fixed settlement only accepts the configured pricing currency",
         );
+      if (BigInt(command.total.amount) <= 0n)
+        throw new PolybillError("x402 checkout total must be positive", {
+          code: "invalid_request",
+          operation: "x402.checkout.create",
+          provider: "x402",
+          connectionId: context.connection.id,
+          retryable: false,
+        });
       const amount = toAtomicAmount(command.total.amount, options.settlement.atomicPerMinor);
       const ref = decodePaymentRef(
         await createPaymentRef(client(context, options), {
@@ -33,31 +46,72 @@ export function createX402Checkout(options: X402AdapterOptions): CheckoutProvide
           label: `Polybill order ${command.orderId}`,
         }),
       );
+      if (
+        ref.snapshot.network !== options.network ||
+        ref.snapshot.payTo.toLowerCase() !== options.payTo.toLowerCase() ||
+        ref.snapshot.asset !== "USDC" ||
+        ref.snapshot.amount !== amount ||
+        (ref.snapshot.invoiceId !== undefined && ref.snapshot.invoiceId !== command.orderId)
+      )
+        throw invalid("x402", "x402.checkout.create");
+      const url = assertX402RefUrl(
+        ref.refUrl,
+        options.gateway,
+        context.connection.environment,
+        "x402.checkout.create",
+      );
+      assertX402RefUrl(
+        ref.snapshot.resource,
+        options.gateway,
+        context.connection.environment,
+        "x402.checkout.create",
+      );
       const value: ProviderCheckoutSnapshot = {
         externalId: ref.refId,
         status: "open",
-        url: ref.refUrl,
+        url,
         ...(ref.snapshot.expiresAt === undefined
           ? {}
-          : { expiresAt: parseIsoDateTime(new Date(ref.snapshot.expiresAt * 1000).toISOString()) }),
+          : {
+              expiresAt: epochSecondsToIso(ref.snapshot.expiresAt, "x402", "x402.checkout.create"),
+            }),
+        total: command.total,
         rawStatus: "active",
       };
       return result(context, value);
     },
     async get(context, externalId) {
+      assertX402Environment(options, context.connection.environment, "x402.checkout.read");
       const ref = decodePaymentRefSnapshot(await getRef(client(context, options), externalId));
+      if (
+        ref.network !== options.network ||
+        ref.payTo.toLowerCase() !== options.payTo.toLowerCase() ||
+        ref.asset !== "USDC"
+      )
+        throw invalid("x402", "x402.checkout.read");
+      const url = assertX402RefUrl(
+        ref.resource,
+        options.gateway,
+        context.connection.environment,
+        "x402.checkout.read",
+      );
+      const expiresAt =
+        ref.expiresAt === undefined
+          ? undefined
+          : epochSecondsToIso(ref.expiresAt, "x402", "x402.checkout.read");
+      const expired =
+        expiresAt !== undefined && Date.parse(expiresAt) <= Date.parse(context.clock.now());
       const value: ProviderCheckoutSnapshot = {
         externalId,
-        status: "open",
-        url: ref.resource,
-        ...(ref.expiresAt === undefined
-          ? {}
-          : { expiresAt: parseIsoDateTime(new Date(ref.expiresAt * 1000).toISOString()) }),
-        rawStatus: "active",
+        status: expired ? "expired" : "open",
+        url,
+        ...(expiresAt === undefined ? {} : { expiresAt }),
+        rawStatus: expired ? "expired" : "active",
       };
       return result(context, value);
     },
     async recoverByIdempotencyKey(context, _key, command) {
+      assertX402Environment(options, context.connection.environment, "x402.checkout.recover");
       const amount = toAtomicAmount(command.total.amount, options.settlement.atomicPerMinor);
       let cursor: string | undefined;
       const seenCursors = new Set<string>();
@@ -88,24 +142,34 @@ export function createX402Checkout(options: X402AdapterOptions): CheckoutProvide
             snapshot.amount !== amount ||
             snapshot.invoiceId !== command.orderId
           )
-            throw new TypeError("x402 recovered ref did not match the requested order");
+            throw invalid("x402", "x402.checkout.recover");
+          const url = assertX402RefUrl(
+            snapshot.resource,
+            options.gateway,
+            context.connection.environment,
+            "x402.checkout.recover",
+          );
+          const expiresAt =
+            match.expiresAt === undefined
+              ? undefined
+              : epochSecondsToIso(match.expiresAt, "x402", "x402.checkout.recover");
+          const expired =
+            expiresAt !== undefined && Date.parse(expiresAt) <= Date.parse(context.clock.now());
           return result(context, {
             externalId: match.refId,
-            status: match.status === "revoked" ? "canceled" : "open",
-            url: snapshot.resource,
-            ...(match.expiresAt === undefined
-              ? {}
-              : { expiresAt: parseIsoDateTime(new Date(match.expiresAt * 1000).toISOString()) }),
+            status: match.status === "revoked" ? "canceled" : expired ? "expired" : "open",
+            url,
+            ...(expiresAt === undefined ? {} : { expiresAt }),
             total: command.total,
-            rawStatus: match.status,
+            rawStatus: match.status === "revoked" ? "revoked" : expired ? "expired" : match.status,
           });
         }
         if (refs.nextCursor === undefined) return undefined;
-        if (seenCursors.has(refs.nextCursor)) throw new TypeError("x402 ref cursor repeated");
+        if (seenCursors.has(refs.nextCursor)) throw invalid("x402", "x402.checkout.recover");
         seenCursors.add(refs.nextCursor);
         cursor = refs.nextCursor;
       }
-      throw new TypeError("x402 ref recovery exceeded the page limit");
+      throw invalid("x402", "x402.checkout.recover");
     },
   };
 }

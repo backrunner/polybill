@@ -31,13 +31,13 @@ export const stripeMigration: ProviderMigrationSource = {
       object(item, "stripe", "stripe.migration.scan"),
     );
     const hasMore = root.has_more;
-    if (typeof hasMore !== "boolean") invalid("stripe", "stripe.migration.scan");
+    if (typeof hasMore !== "boolean") throw invalid("stripe", "stripe.migration.scan");
     const last = items.at(-1);
     const nextCursor =
       hasMore && last !== undefined
         ? stringField(last, "id", "stripe", "stripe.migration.scan")
         : undefined;
-    if (hasMore && nextCursor === undefined) invalid("stripe", "stripe.migration.scan");
+    if (hasMore && nextCursor === undefined) throw invalid("stripe", "stripe.migration.scan");
     return { items, ...(nextCursor === undefined ? {} : { nextCursor }) };
   },
 };

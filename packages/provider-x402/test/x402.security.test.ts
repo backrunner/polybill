@@ -13,7 +13,7 @@ const connection: ConnectionRef = {
   id: parseId<"ConnectionId">("conn_x402sec01", "conn"),
   tenantId,
   provider: "x402",
-  environment: "test",
+  environment: "live",
 };
 
 describe("x402 settlement security", () => {

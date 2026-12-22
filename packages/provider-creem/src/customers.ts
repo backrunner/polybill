@@ -1,4 +1,6 @@
 import {
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   stringField,
@@ -32,26 +34,26 @@ export const creemCustomers: CustomerProvider = {
   },
   async get(context, externalId) {
     const query = new URLSearchParams({ customer_id: externalId });
-    return creemResult(
-      context,
-      decode((await creemRequest(context, "GET", `/v1/customers?${query.toString()}`)).json()),
+    const snapshot = decode(
+      (await creemRequest(context, "GET", `/v1/customers?${query.toString()}`)).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("creem", "creem.customer.read");
+    return creemResult(context, snapshot);
   },
   async update(context, externalId, input) {
     if (input.email !== undefined)
       throw unsupported(context, "Creem does not allow customer email updates");
-    return creemResult(
-      context,
-      decode(
-        (
-          await creemRequest(context, "PATCH", "/v1/customers", {
-            customer_id: externalId,
-            ...(input.name === undefined ? {} : { name: input.name }),
-            ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
-          })
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await creemRequest(context, "PATCH", "/v1/customers", {
+          customer_id: externalId,
+          ...(input.name === undefined ? {} : { name: input.name }),
+          ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+        })
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("creem", "creem.customer.update");
+    return creemResult(context, snapshot);
   },
   async portal(context, externalId) {
     const root = object(
@@ -65,7 +67,11 @@ export const creemCustomers: CustomerProvider = {
     );
     return creemResult(context, {
       externalId,
-      url: stringField(root, "customer_portal_link", "creem", "creem.customer.portal.decode"),
+      url: assertHostedHttpsUrl(
+        stringField(root, "customer_portal_link", "creem", "creem.customer.portal.decode"),
+        "creem",
+        "creem.customer.portal.decode",
+      ),
     });
   },
 };

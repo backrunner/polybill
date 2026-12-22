@@ -90,7 +90,7 @@ describe("Lemon Squeezy webhook contract", () => {
 
   it("uses raw HMAC and a deterministic digest delivery key", async () => {
     const body =
-      '{"meta":{"event_name":"order_created"},"data":{"id":"order_fixture","attributes":{"created_at":"2026-08-25T00:00:00.000Z"}}}';
+      '{"meta":{"event_name":"order_created","test_mode":true},"data":{"id":"order_fixture","attributes":{"test_mode":true,"status":"paid","created_at":"2026-08-25T00:00:00.000Z"}}}';
     const secret = "lemon-webhook-secret";
     const signature = hex(await hmacSha256(secret, utf8(body)));
     const adapter = createLemonSqueezyAdapter();
@@ -235,7 +235,7 @@ function context(fetch: typeof globalThis.fetch) {
 }
 
 function jsonApi(type: string, id: string, attributes: Readonly<Record<string, unknown>>) {
-  return { data: { type, id, attributes } };
+  return { data: { type, id, attributes: { test_mode: true, ...attributes } } };
 }
 
 function hex(value: Uint8Array): string {

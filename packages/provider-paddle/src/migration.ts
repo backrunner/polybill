@@ -32,7 +32,7 @@ export const paddleMigration: ProviderMigrationSource = {
     );
     const meta = object(root.meta, "paddle", "paddle.migration.scan");
     const pagination = object(meta.pagination, "paddle", "paddle.migration.scan");
-    if (typeof pagination.has_more !== "boolean") invalid("paddle", "paddle.migration.scan");
+    if (typeof pagination.has_more !== "boolean") throw invalid("paddle", "paddle.migration.scan");
     const nextCursor = pagination.has_more
       ? cursorFromNext(
           context,

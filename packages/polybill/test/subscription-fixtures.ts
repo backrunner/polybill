@@ -104,6 +104,7 @@ export const stripeSubscription = {
   cancel_at_period_end: false,
 };
 export const lemonAttributes = {
+  test_mode: true,
   customer_id: 42,
   variant_id: 21,
   status: "active",

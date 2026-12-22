@@ -23,7 +23,8 @@ export function createLemonSqueezyAdapter(): ProviderAdapter {
     reconcile: {
       async checkout(context, externalId) {
         const snapshot = await lemonCheckout.get(context, externalId);
-        return snapshot.value.status === "unknown"
+        // Lemon Squeezy /v1/checkouts/:id cannot confirm order completion; open sessions stay unknown.
+        return snapshot.value.status === "open" || snapshot.value.status === "unknown"
           ? [
               {
                 kind: "unknown_remote_state",

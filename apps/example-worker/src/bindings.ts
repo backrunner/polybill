@@ -36,6 +36,9 @@ export interface WorkerEnv {
   readonly POLYBILL_ENVIRONMENT: string;
   readonly POLYBILL_API_KEY: string;
   readonly POLYBILL_WEBHOOK_SECRET: string;
+  readonly POLYBILL_COMMERCIAL_TERMS_REF?: string;
+  readonly POLYBILL_FASTSPRING_USERNAME?: string;
+  readonly POLYBILL_FASTSPRING_CHECKOUT_PATH?: string;
   readonly POLYBILL_DIGEST_KEY: string;
   readonly POLYBILL_ENCRYPTION_KEY: string;
   readonly POLYBILL_X402_GATEWAY?: string;

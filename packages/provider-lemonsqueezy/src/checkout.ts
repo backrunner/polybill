@@ -1,4 +1,6 @@
 import {
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   providerIntegerAmount,
@@ -18,12 +20,13 @@ export const lemonCheckout: CheckoutProvider = {
     return create(context, command);
   },
   async get(context, externalId) {
-    return result(
+    const value = decode(
       context,
-      decode(
-        (await lemonRequest(context, "GET", `/checkouts/${encodeURIComponent(externalId)}`)).json(),
-      ),
+      (await lemonRequest(context, "GET", `/checkouts/${encodeURIComponent(externalId)}`)).json(),
     );
+    if (value.externalId !== externalId)
+      throw invalid("lemonSqueezy", "lemonSqueezy.checkout.read");
+    return result(context, value);
   },
 };
 
@@ -42,6 +45,7 @@ async function create(
       retryable: false,
     });
   if (
+    command.discount !== undefined ||
     command.lines.length !== 1 ||
     line === undefined ||
     line.externalPriceId === undefined ||
@@ -87,7 +91,7 @@ async function create(
       },
     },
   };
-  const value = decode((await lemonRequest(context, "POST", "/checkouts", body)).json());
+  const value = decode(context, (await lemonRequest(context, "POST", "/checkouts", body)).json());
   return {
     ...result(context, value),
     warnings: [
@@ -99,18 +103,27 @@ async function create(
   };
 }
 
-function decode(value: unknown): ProviderCheckoutSnapshot {
+function decode(context: ProviderContext, value: unknown): ProviderCheckoutSnapshot {
   const root = object(value, "lemonSqueezy", "lemonSqueezy.checkout.decode");
   const data = object(root.data, "lemonSqueezy", "lemonSqueezy.checkout.decode");
   const attributes = object(data.attributes, "lemonSqueezy", "lemonSqueezy.checkout.decode");
-  const url = optionalString(attributes, "url");
-  const expiresAt = optionalString(attributes, "expires_at");
+  if (attributes.test_mode !== (context.connection.environment === "test"))
+    throw invalid("lemonSqueezy", "lemonSqueezy.checkout.decode");
+  const rawUrl = optionalString(attributes, "url");
+  const url =
+    rawUrl === undefined
+      ? undefined
+      : assertHostedHttpsUrl(rawUrl, "lemonSqueezy", "lemonSqueezy.checkout.decode");
+  const rawExpiresAt = optionalString(attributes, "expires_at");
+  const expiresAt = rawExpiresAt === undefined ? undefined : parseIsoDateTime(rawExpiresAt);
+  const expired =
+    expiresAt !== undefined && Date.parse(expiresAt) <= Date.parse(context.clock.now());
   return {
     externalId: stringField(data, "id", "lemonSqueezy", "lemonSqueezy.checkout.decode"),
-    status: "open",
+    status: expired ? "expired" : "open",
     ...(url === undefined ? {} : { url }),
-    ...(expiresAt === undefined ? {} : { expiresAt: parseIsoDateTime(expiresAt) }),
-    rawStatus: "created",
+    ...(expiresAt === undefined ? {} : { expiresAt }),
+    rawStatus: expired ? "expired" : "created",
   };
 }
 

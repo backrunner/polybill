@@ -12,17 +12,18 @@ import { parseIsoDateTime } from "@polybill/core";
 export const lemonWebhooks: WebhookProvider = {
   async verify(input) {
     const signature = input.headers.get("x-signature");
-    if (signature === null) throw signatureError("lemonSqueezy");
+    if (signature === null || input.secret.active.length === 0)
+      throw signatureError("lemonSqueezy");
     const active = await verifyHmacHex(input.secret.active, input.rawBody, signature);
     const previous =
       !active &&
       input.secret.previous !== undefined &&
+      input.secret.previous.length > 0 &&
       (await verifyHmacHex(input.secret.previous, input.rawBody, signature));
     if (!active && !previous) throw signatureError("lemonSqueezy");
     const root = decodeRoot(input.rawBody);
     const meta = object(root.meta, "lemonSqueezy", "lemonSqueezy.webhook.verify");
-    if (meta.test_mode !== undefined && meta.test_mode !== (input.environment === "test"))
-      throw signatureError("lemonSqueezy");
+    if (meta.test_mode !== (input.environment === "test")) throw signatureError("lemonSqueezy");
     const data = object(root.data, "lemonSqueezy", "lemonSqueezy.webhook.verify");
     const attributes = object(data.attributes, "lemonSqueezy", "lemonSqueezy.webhook.verify");
     if (
@@ -42,8 +43,10 @@ export const lemonWebhooks: WebhookProvider = {
     };
   },
   decode(event) {
+    if (event.provider !== "lemonSqueezy") throw signatureError("lemonSqueezy");
     const root = decodeRoot(event.rawBody);
     const meta = object(root.meta, "lemonSqueezy", "lemonSqueezy.webhook.decode");
+    if (meta.test_mode !== (event.environment === "test")) throw signatureError("lemonSqueezy");
     const data = object(root.data, "lemonSqueezy", "lemonSqueezy.webhook.decode");
     const attributes = object(data.attributes, "lemonSqueezy", "lemonSqueezy.webhook.decode");
     const occurredAt =
@@ -59,7 +62,8 @@ export const lemonWebhooks: WebhookProvider = {
     };
   },
   async map(event, context) {
-    const mapping = mappingFor(event.type);
+    if (context.connection.provider !== "lemonSqueezy") throw signatureError("lemonSqueezy");
+    const mapping = mappingFor(event.type, event.payload);
     const externalId = event.externalIds.object;
     if (mapping === undefined || externalId === undefined)
       return [
@@ -108,9 +112,19 @@ async function sha256(value: Uint8Array): Promise<string> {
 
 function mappingFor(
   type: string,
+  payload: unknown,
 ): { readonly type: string; readonly aggregate: string } | undefined {
+  if (type === "order_created") {
+    const status = orderStatus(payload);
+    if (status === "paid") return { type: "payment.succeeded.v1", aggregate: "order" };
+    if (status === "pending") return { type: "payment.processing.v1", aggregate: "order" };
+    if (status === "failed" || status === "fraudulent")
+      return { type: "payment.failed.v1", aggregate: "order" };
+    if (status === "refunded" || status === "partial_refund")
+      return { type: "refund.succeeded.v1", aggregate: "order" };
+    return undefined;
+  }
   const map: Readonly<Record<string, { readonly type: string; readonly aggregate: string }>> = {
-    order_created: { type: "payment.succeeded.v1", aggregate: "order" },
     order_refunded: { type: "refund.succeeded.v1", aggregate: "order" },
     subscription_resumed: { type: "subscription.changed.v1", aggregate: "subscription" },
     subscription_paused: { type: "subscription.changed.v1", aggregate: "subscription" },
@@ -121,4 +135,11 @@ function mappingFor(
     subscription_expired: { type: "subscription.canceled.v1", aggregate: "subscription" },
   };
   return map[type];
+}
+
+function orderStatus(payload: unknown): string | undefined {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return undefined;
+  const attrs = (payload as Record<string, unknown>).attributes;
+  if (typeof attrs !== "object" || attrs === null || Array.isArray(attrs)) return undefined;
+  return optionalString(attrs as Record<string, unknown>, "status");
 }

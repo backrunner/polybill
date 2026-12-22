@@ -1,5 +1,6 @@
 import {
   canonicalWebhookEvent,
+  epochMillisToIso,
   object,
   optionalString,
   signatureError,
@@ -7,7 +8,6 @@ import {
   verifyHmacHex,
   type WebhookProvider,
 } from "@polybill/adapter-kit";
-import { parseIsoDateTime } from "@polybill/core";
 
 const creditEvents = new Set([
   "credits.granted",
@@ -20,15 +20,17 @@ const creditEvents = new Set([
 export const creemWebhooks: WebhookProvider = {
   async verify(input) {
     const signature = input.headers.get("creem-signature");
-    if (signature === null) throw signatureError("creem");
+    if (signature === null || input.secret.active.length === 0) throw signatureError("creem");
     const active = await verifyHmacHex(input.secret.active, input.rawBody, signature);
     const previous =
       !active &&
       input.secret.previous !== undefined &&
+      input.secret.previous.length > 0 &&
       (await verifyHmacHex(input.secret.previous, input.rawBody, signature));
     if (!active && !previous) throw signatureError("creem");
     const root = decodeRoot(input.rawBody);
     const id = stringField(root, "id", "creem", "creem.webhook.decode");
+    if (id.length === 0) throw signatureError("creem");
     const keyId = active ? input.secret.activeKeyId : input.secret.previousKeyId;
     return {
       provider: "creem",
@@ -41,6 +43,7 @@ export const creemWebhooks: WebhookProvider = {
     };
   },
   decode(event) {
+    if (event.provider !== "creem") throw signatureError("creem");
     const root = decodeRoot(event.rawBody);
     const payload = object(root.object, "creem", "creem.webhook.decode");
     const created = root.created_at;
@@ -53,13 +56,14 @@ export const creemWebhooks: WebhookProvider = {
         object: stringField(payload, "id", "creem", "creem.webhook.decode"),
         ...(customer === undefined ? {} : { customer }),
       },
-      ...(typeof created === "number"
-        ? { occurredAt: parseIsoDateTime(new Date(created).toISOString()) }
+      ...(created !== undefined && created !== null
+        ? { occurredAt: epochMillisToIso(created, "creem", "creem.webhook.decode") }
         : {}),
       payload,
     };
   },
   async map(event, context) {
+    if (context.connection.provider !== "creem") throw signatureError("creem");
     const creditEvent = creditEvents.has(event.type);
     const mapping = mappingFor(event.type);
     const externalId = creditEvent ? event.externalIds.customer : event.externalIds.object;

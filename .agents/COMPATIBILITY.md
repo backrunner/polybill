@@ -16,6 +16,8 @@
 | Adapter | Descriptor | Offline contract | Workerd import | Sandbox evidence in this repo | Known blockers |
 | --- | --- | --- | --- | --- | --- |
 | Stripe | experimental | present | present | not recorded | real test account, test clock and API drift run |
+| Stripe Managed Payments | experimental | present | present | not recorded | eligible account, product tax codes, read-back on the pinned API, provider-assisted migration |
+| FastSpring | experimental | present | present | not recorded | Sessions v2 test storefront, order-tag read-back and renewal validation |
 | Dodo Payments | experimental | present | present | not recorded | subscription/discount semantics and real MoR verification |
 | Polar | experimental | present | present | not recorded | discount and subscription create semantics |
 | Creem | experimental | present | present | not recorded | refund read-back and active subscription migration |

@@ -1,6 +1,7 @@
 import {
   assertWebhookTimestamp,
   canonicalWebhookEvent,
+  epochSecondsToIso,
   joinBytes,
   object,
   optionalString,
@@ -10,101 +11,121 @@ import {
   verifyHmacHex,
   type WebhookProvider,
 } from "@polybill/adapter-kit";
-import { parseIsoDateTime } from "@polybill/core";
+import { isManagedStripeObject, managedProvider } from "./managed-scope.js";
 
-export const stripeWebhooks: WebhookProvider = {
-  async verify(input) {
-    const header = input.headers.get("stripe-signature");
-    if (header === null) throw signatureError("stripe");
-    const fields = header.split(",").map((part) => part.trim());
-    const timestampText = fields.find((part) => part.startsWith("t="))?.slice(2);
-    const signatures = fields.filter((part) => part.startsWith("v1=")).map((part) => part.slice(3));
-    const timestamp = Number(timestampText);
-    assertWebhookTimestamp(timestamp, input.now, 300, "stripe");
-    const message = joinBytes(utf8(`${timestamp}.`), input.rawBody);
-    const active = await matches(input.secret.active, signatures, message);
-    const previous =
-      !active &&
-      input.secret.previous !== undefined &&
-      (await matches(input.secret.previous, signatures, message));
-    if (!active && !previous) throw signatureError("stripe");
-    const root = decodeRoot(input.rawBody);
-    if (root.livemode !== undefined && root.livemode !== (input.environment === "live"))
-      throw signatureError("stripe");
-    const eventId = stringField(root, "id", "stripe", "stripe.webhook.decode");
-    const keyId = active ? input.secret.activeKeyId : input.secret.previousKeyId;
-    return {
-      provider: "stripe",
-      environment: input.environment,
-      deliveryKey: `stripe:${eventId}`,
-      providerEventId: eventId,
-      rawBody: input.rawBody,
-      verifiedAt: input.now,
-      ...(keyId === undefined ? {} : { keyId }),
-    };
-  },
-  decode(event) {
-    const root = decodeRoot(event.rawBody);
-    const data = object(root.data, "stripe", "stripe.webhook.decode");
-    const payload = object(data.object, "stripe", "stripe.webhook.decode");
-    const paymentIntent = optionalString(payload, "payment_intent");
-    const created = root.created;
-    return {
-      type: stringField(root, "type", "stripe", "stripe.webhook.decode"),
-      externalIds: {
-        event: stringField(root, "id", "stripe", "stripe.webhook.decode"),
-        object: stringField(payload, "id", "stripe", "stripe.webhook.decode"),
-        ...(paymentIntent === undefined ? {} : { payment: paymentIntent }),
-      },
-      ...(typeof created === "number"
-        ? { occurredAt: parseIsoDateTime(new Date(created * 1000).toISOString()) }
-        : {}),
-      payload,
-    };
-  },
-  async map(event, context) {
-    const mapping = eventMapping(event.type);
-    if (mapping === undefined)
+export const stripeWebhooks = webhooksFor("stripe");
+export const stripeManagedWebhooks = webhooksFor(managedProvider);
+
+function webhooksFor(provider: "stripe" | typeof managedProvider): WebhookProvider {
+  return {
+    async verify(input) {
+      const header = input.headers.get("stripe-signature");
+      if (header === null || input.secret.active.length === 0) throw signatureError(provider);
+      const fields = header.split(",").map((part) => part.trim());
+      const timestampText = fields.find((part) => part.startsWith("t="))?.slice(2);
+      const signatures = fields
+        .filter((part) => part.startsWith("v1="))
+        .map((part) => part.slice(3));
+      const timestamp = Number(timestampText);
+      assertWebhookTimestamp(timestamp, input.now, 300, provider);
+      const message = joinBytes(utf8(`${timestamp}.`), input.rawBody);
+      const active = await matches(input.secret.active, signatures, message);
+      const previous =
+        !active &&
+        input.secret.previous !== undefined &&
+        input.secret.previous.length > 0 &&
+        (await matches(input.secret.previous, signatures, message));
+      if (!active && !previous) throw signatureError(provider);
+      const root = decodeRoot(input.rawBody, provider);
+      if (
+        (provider === managedProvider || root.livemode !== undefined) &&
+        root.livemode !== (input.environment === "live")
+      )
+        throw signatureError(provider);
+      const eventId = stringField(root, "id", provider, "stripe.webhook.decode");
+      if (eventId.length === 0) throw signatureError(provider);
+      const keyId = active ? input.secret.activeKeyId : input.secret.previousKeyId;
+      return {
+        provider,
+        environment: input.environment,
+        deliveryKey: `${provider}:${eventId}`,
+        providerEventId: eventId,
+        rawBody: input.rawBody,
+        verifiedAt: input.now,
+        ...(keyId === undefined ? {} : { keyId }),
+      };
+    },
+    decode(event) {
+      const operation = "stripe.webhook.decode";
+      if (event.provider !== provider) throw signatureError(provider);
+      const root = decodeRoot(event.rawBody, provider);
+      const data = object(root.data, provider, operation);
+      const payload = object(data.object, provider, operation);
+      const paymentIntent = optionalString(payload, "payment_intent");
+      const created = root.created;
+      return {
+        type: stringField(root, "type", provider, operation),
+        externalIds: {
+          event: stringField(root, "id", provider, operation),
+          object: stringField(payload, "id", provider, operation),
+          ...(paymentIntent === undefined ? {} : { payment: paymentIntent }),
+        },
+        ...(created !== undefined && created !== null
+          ? { occurredAt: epochSecondsToIso(created, provider, operation) }
+          : {}),
+        payload,
+      };
+    },
+    async map(event, context) {
+      if (context.connection.provider !== provider) throw signatureError(provider);
+      const managed = isManagedStripeObject(object(event.payload, provider, "stripe.webhook.map"));
+      const eventType = eventMapping(event.type);
+      const mapping =
+        managed === (provider === managedProvider) || eventType?.aggregate === "refund"
+          ? eventType
+          : undefined;
+      if (mapping === undefined)
+        return [
+          await canonicalWebhookEvent({
+            event,
+            context,
+            type: "unmapped_provider_event.v1",
+            aggregateType: "connection",
+            aggregateId: context.connection.id,
+          }),
+        ];
+      const externalId =
+        mapping.aggregate === "payment"
+          ? (event.externalIds.payment ?? event.externalIds.object)
+          : event.externalIds.object;
+      if (externalId === undefined)
+        return [
+          await canonicalWebhookEvent({
+            event,
+            context,
+            type: "unmapped_provider_event.v1",
+            aggregateType: "connection",
+            aggregateId: context.connection.id,
+          }),
+        ];
+      const canonicalId = await context.lookup.findCanonicalId({
+        tenantId: context.tenantId,
+        connectionId: context.connection.id,
+        entityType: mapping.aggregate,
+        externalId,
+      });
       return [
         await canonicalWebhookEvent({
           event,
           context,
-          type: "unmapped_provider_event.v1",
-          aggregateType: "connection",
-          aggregateId: context.connection.id,
+          type: canonicalId === undefined ? "unmapped_provider_event.v1" : mapping.type,
+          aggregateType: canonicalId === undefined ? "connection" : mapping.aggregate,
+          aggregateId: canonicalId ?? context.connection.id,
         }),
       ];
-    const externalId =
-      mapping.aggregate === "payment"
-        ? (event.externalIds.payment ?? event.externalIds.object)
-        : event.externalIds.object;
-    if (externalId === undefined)
-      return [
-        await canonicalWebhookEvent({
-          event,
-          context,
-          type: "unmapped_provider_event.v1",
-          aggregateType: "connection",
-          aggregateId: context.connection.id,
-        }),
-      ];
-    const canonicalId = await context.lookup.findCanonicalId({
-      tenantId: context.tenantId,
-      connectionId: context.connection.id,
-      entityType: mapping.aggregate,
-      externalId,
-    });
-    return [
-      await canonicalWebhookEvent({
-        event,
-        context,
-        type: canonicalId === undefined ? "unmapped_provider_event.v1" : mapping.type,
-        aggregateType: canonicalId === undefined ? "connection" : mapping.aggregate,
-        aggregateId: canonicalId ?? context.connection.id,
-      }),
-    ];
-  },
-};
+    },
+  };
+}
 
 async function matches(
   secret: string,
@@ -116,14 +137,14 @@ async function matches(
   return false;
 }
 
-function decodeRoot(rawBody: Uint8Array) {
+function decodeRoot(rawBody: Uint8Array, provider: "stripe" | typeof managedProvider) {
   let value: unknown;
   try {
     value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(rawBody)) as unknown;
   } catch {
-    throw signatureError("stripe");
+    throw signatureError(provider);
   }
-  return object(value, "stripe", "stripe.webhook.decode");
+  return object(value, provider, "stripe.webhook.decode");
 }
 
 function eventMapping(

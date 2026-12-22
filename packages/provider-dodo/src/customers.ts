@@ -1,4 +1,6 @@
 import {
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   stringField,
@@ -27,26 +29,24 @@ export const dodoCustomers: CustomerProvider = {
     );
   },
   async get(context, externalId) {
-    return dodoResult(
-      context,
-      decode(
-        (await dodoRequest(context, "GET", `/customers/${encodeURIComponent(externalId)}`)).json(),
-      ),
+    const snapshot = decode(
+      (await dodoRequest(context, "GET", `/customers/${encodeURIComponent(externalId)}`)).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("dodo", "dodo.customer.read");
+    return dodoResult(context, snapshot);
   },
   async update(context, externalId, input) {
-    return dodoResult(
-      context,
-      decode(
-        (
-          await dodoRequest(context, "PATCH", `/customers/${encodeURIComponent(externalId)}`, {
-            ...(input.email === undefined ? {} : { email: input.email }),
-            ...(input.name === undefined ? {} : { name: input.name }),
-            ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
-          })
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await dodoRequest(context, "PATCH", `/customers/${encodeURIComponent(externalId)}`, {
+          ...(input.email === undefined ? {} : { email: input.email }),
+          ...(input.name === undefined ? {} : { name: input.name }),
+          ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+        })
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("dodo", "dodo.customer.update");
+    return dodoResult(context, snapshot);
   },
   async portal(context, externalId, returnUrl) {
     const query = new URLSearchParams({ return_url: returnUrl, send_email: "false" });
@@ -63,7 +63,11 @@ export const dodoCustomers: CustomerProvider = {
     );
     return dodoResult(context, {
       externalId,
-      url: stringField(root, "link", "dodo", "dodo.customer.portal.decode"),
+      url: assertHostedHttpsUrl(
+        stringField(root, "link", "dodo", "dodo.customer.portal.decode"),
+        "dodo",
+        "dodo.customer.portal.decode",
+      ),
     });
   },
 };

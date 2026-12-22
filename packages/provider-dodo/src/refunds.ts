@@ -1,4 +1,5 @@
 import {
+  invalid,
   object,
   optionalString,
   stringField,
@@ -19,26 +20,25 @@ export const dodoRefunds: RefundProvider = {
         connectionId: context.connection.id,
         retryable: false,
       });
-    return dodoResult(
-      context,
-      decode(
-        (
-          await dodoRequest(context, "POST", "/refunds", {
-            payment_id: input.externalPaymentId,
-            ...(input.reason === undefined ? {} : { reason: input.reason }),
-            metadata: input.metadata,
-          })
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await dodoRequest(context, "POST", "/refunds", {
+          payment_id: input.externalPaymentId,
+          ...(input.reason === undefined ? {} : { reason: input.reason }),
+          metadata: input.metadata,
+        })
+      ).json(),
     );
+    if (snapshot.externalPaymentId !== input.externalPaymentId)
+      throw invalid("dodo", "dodo.refund.create");
+    return dodoResult(context, snapshot);
   },
   async get(context, externalId) {
-    return dodoResult(
-      context,
-      decode(
-        (await dodoRequest(context, "GET", `/refunds/${encodeURIComponent(externalId)}`)).json(),
-      ),
+    const snapshot = decode(
+      (await dodoRequest(context, "GET", `/refunds/${encodeURIComponent(externalId)}`)).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("dodo", "dodo.refund.read");
+    return dodoResult(context, snapshot);
   },
 };
 
@@ -47,7 +47,7 @@ function decode(value: unknown): ProviderRefundSnapshot {
   const amount = root.amount;
   const currency = optionalString(root, "currency");
   if (!Number.isSafeInteger(amount) || Number(amount) < 0 || currency === undefined)
-    throw new TypeError("Dodo refund response has no authoritative amount and currency");
+    throw invalid("dodo", "dodo.refund.decode");
   const rawStatus = stringField(root, "status", "dodo", "dodo.refund.decode");
   return {
     externalId: stringField(root, "refund_id", "dodo", "dodo.refund.decode"),

@@ -1,4 +1,6 @@
 import {
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   stringField,
@@ -30,26 +32,24 @@ export function createPolarCustomers(request: PolarRequest = polarRequest): Cust
       );
     },
     async get(context, externalId) {
-      return polarResult(
-        context,
-        decode(
-          (await request(context, "GET", `/v1/customers/${encodeURIComponent(externalId)}`)).json(),
-        ),
+      const snapshot = decode(
+        (await request(context, "GET", `/v1/customers/${encodeURIComponent(externalId)}`)).json(),
       );
+      if (snapshot.externalId !== externalId) throw invalid("polar", "polar.customer.read");
+      return polarResult(context, snapshot);
     },
     async update(context, externalId, input) {
-      return polarResult(
-        context,
-        decode(
-          (
-            await request(context, "PATCH", `/v1/customers/${encodeURIComponent(externalId)}`, {
-              ...(input.email === undefined ? {} : { email: input.email }),
-              ...(input.name === undefined ? {} : { name: input.name }),
-              ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
-            })
-          ).json(),
-        ),
+      const snapshot = decode(
+        (
+          await request(context, "PATCH", `/v1/customers/${encodeURIComponent(externalId)}`, {
+            ...(input.email === undefined ? {} : { email: input.email }),
+            ...(input.name === undefined ? {} : { name: input.name }),
+            ...(input.metadata === undefined ? {} : { metadata: input.metadata }),
+          })
+        ).json(),
       );
+      if (snapshot.externalId !== externalId) throw invalid("polar", "polar.customer.update");
+      return polarResult(context, snapshot);
     },
     async tombstone(context, externalId) {
       await request(
@@ -73,7 +73,11 @@ export function createPolarCustomers(request: PolarRequest = polarRequest): Cust
       const expiresAt = optionalString(root, "expires_at");
       return polarResult(context, {
         externalId,
-        url: stringField(root, "customer_portal_url", "polar", "polar.customer.portal.decode"),
+        url: assertHostedHttpsUrl(
+          stringField(root, "customer_portal_url", "polar", "polar.customer.portal.decode"),
+          "polar",
+          "polar.customer.portal.decode",
+        ),
         ...(expiresAt === undefined ? {} : { expiresAt: parseIsoDateTime(expiresAt) }),
       });
     },

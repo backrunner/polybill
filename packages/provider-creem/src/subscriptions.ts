@@ -1,6 +1,7 @@
 import {
   arrayField,
   assertSubscriptionIdentity,
+  invalid,
   object,
   singleSubscriptionItem,
   subscriptionUnsupported,
@@ -62,27 +63,26 @@ export const creemSubscriptions: SubscriptionProvider = {
           ? "proration-charge-immediately"
           : "proration-charge";
     if (existing !== undefined) {
-      return creemResult(
-        context,
-        decode(
-          (
-            await creemRequest(
-              context,
-              "POST",
-              `/v1/subscriptions/${encodeURIComponent(externalId)}`,
-              {
-                items: [
-                  {
-                    id: stringField(existing, "id", "creem", "creem.subscription.read"),
-                    units: item.quantity,
-                  },
-                ],
-                update_behavior,
-              },
-            )
-          ).json(),
-        ),
+      const updated = decode(
+        (
+          await creemRequest(
+            context,
+            "POST",
+            `/v1/subscriptions/${encodeURIComponent(externalId)}`,
+            {
+              items: [
+                {
+                  id: stringField(existing, "id", "creem", "creem.subscription.read"),
+                  units: item.quantity,
+                },
+              ],
+              update_behavior,
+            },
+          )
+        ).json(),
       );
+      assertSubscriptionIdentity(updated.externalId, externalId, "creem");
+      return creemResult(context, updated);
     }
     if (item.quantity !== (decode(current).items[0]?.quantity ?? 1))
       throw subscriptionUnsupported(
@@ -90,22 +90,21 @@ export const creemSubscriptions: SubscriptionProvider = {
         "Change product and quantity separately to avoid duplicate prorations",
       );
     if (productId === item.externalPriceId) return creemResult(context, decode(current));
-    return creemResult(
-      context,
-      decode(
-        (
-          await creemRequest(
-            context,
-            "POST",
-            `/v1/subscriptions/${encodeURIComponent(externalId)}/upgrade`,
-            {
-              product_id: item.externalPriceId,
-              update_behavior,
-            },
-          )
-        ).json(),
-      ),
+    const upgraded = decode(
+      (
+        await creemRequest(
+          context,
+          "POST",
+          `/v1/subscriptions/${encodeURIComponent(externalId)}/upgrade`,
+          {
+            product_id: item.externalPriceId,
+            update_behavior,
+          },
+        )
+      ).json(),
     );
+    assertSubscriptionIdentity(upgraded.externalId, externalId, "creem");
+    return creemResult(context, upgraded);
   },
   async clearScheduledChange(context, externalId, kind) {
     if (kind !== "cancel")
@@ -128,70 +127,67 @@ export const creemSubscriptions: SubscriptionProvider = {
         );
       return creemResult(context, current);
     }
-    return creemResult(
-      context,
-      decode(
-        (
-          await creemRequest(
-            context,
-            "POST",
-            `/v1/subscriptions/${encodeURIComponent(externalId)}/resume`,
-          )
-        ).json(),
-      ),
+    const resumed = decode(
+      (
+        await creemRequest(
+          context,
+          "POST",
+          `/v1/subscriptions/${encodeURIComponent(externalId)}/resume`,
+        )
+      ).json(),
     );
+    assertSubscriptionIdentity(resumed.externalId, externalId, "creem");
+    return creemResult(context, resumed);
   },
   async get(context, externalId) {
     const query = new URLSearchParams({ subscription_id: externalId });
-    return creemResult(
-      context,
-      decode((await creemRequest(context, "GET", `/v1/subscriptions?${query.toString()}`)).json()),
+    const snapshot = decode(
+      (await creemRequest(context, "GET", `/v1/subscriptions?${query.toString()}`)).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "creem");
+    return creemResult(context, snapshot);
   },
   async cancel(context, externalId, timing) {
-    return creemResult(
-      context,
-      decode(
-        (
-          await creemRequest(
-            context,
-            "POST",
-            `/v1/subscriptions/${encodeURIComponent(externalId)}/cancel`,
-            { mode: timing === "immediately" ? "immediate" : "scheduled" },
-          )
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await creemRequest(
+          context,
+          "POST",
+          `/v1/subscriptions/${encodeURIComponent(externalId)}/cancel`,
+          { mode: timing === "immediately" ? "immediate" : "scheduled" },
+        )
+      ).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "creem");
+    return creemResult(context, snapshot);
   },
   async pause(context, externalId, policy) {
     assertSubscriptionPausePolicy(policy, context.clock.now());
     assertPausePolicy(context.connection.id, policy);
-    return creemResult(
-      context,
-      decode(
-        (
-          await creemRequest(
-            context,
-            "POST",
-            `/v1/subscriptions/${encodeURIComponent(externalId)}/pause`,
-          )
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await creemRequest(
+          context,
+          "POST",
+          `/v1/subscriptions/${encodeURIComponent(externalId)}/pause`,
+        )
+      ).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "creem");
+    return creemResult(context, snapshot);
   },
   async resume(context, externalId) {
-    return creemResult(
-      context,
-      decode(
-        (
-          await creemRequest(
-            context,
-            "POST",
-            `/v1/subscriptions/${encodeURIComponent(externalId)}/resume`,
-          )
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await creemRequest(
+          context,
+          "POST",
+          `/v1/subscriptions/${encodeURIComponent(externalId)}/resume`,
+        )
+      ).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "creem");
+    return creemResult(context, snapshot);
   },
 };
 
@@ -224,7 +220,7 @@ function decode(value: unknown): ProviderSubscriptionSnapshot {
             (Array.isArray(root.items) && root.items.length === 1
               ? id(root.product, "product")
               : undefined);
-          if (priceId === undefined) throw new TypeError("Creem subscription item has no price ID");
+          if (priceId === undefined) throw invalid("creem", "creem.subscription.decode");
           const units = item.units;
           return {
             externalPriceId: priceId,
@@ -258,6 +254,7 @@ function status(value: string): SubscriptionStatus | "unknown" {
     return value as SubscriptionStatus;
   if (value === "canceled") return "canceled";
   if (value === "scheduled_cancel") return "active";
+  if (value === "expired") return "unpaid";
   return "unknown";
 }
 

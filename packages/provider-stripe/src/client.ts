@@ -1,11 +1,12 @@
 import {
   createHttpTransport,
   assertCredentialEnvironment,
+  invalid,
   providerIdempotencyKey,
   type HttpResponse,
   type ProviderContext,
 } from "@polybill/adapter-kit";
-import { PolybillError } from "@polybill/core";
+import { money, parseCurrency, PolybillError, type Money } from "@polybill/core";
 
 const API = "https://api.stripe.com";
 export const STRIPE_API_VERSION = "2025-08-27.basil";
@@ -22,7 +23,7 @@ export async function stripeRequest(
     throw new PolybillError("Stripe credential does not match the connection environment", {
       code: "authentication_failed",
       operation: "stripe.authenticate",
-      provider: "stripe",
+      provider: context.connection.provider,
       connectionId: context.connection.id,
       retryable: false,
     });
@@ -30,7 +31,7 @@ export async function stripeRequest(
   const key = await providerIdempotencyKey(context, method, path);
   const response = await createHttpTransport({
     fetch: context.fetch,
-    provider: "stripe",
+    provider: context.connection.provider,
     deadline: context.deadline,
     clock: context.clock,
   }).send({
@@ -52,6 +53,52 @@ function matchesEnvironment(key: string, environment: "test" | "live"): boolean 
   return environment === "test" ? /^(sk|rk)_test_/.test(key) : /^(sk|rk)_live_/.test(key);
 }
 
+// Currencies where Stripe's integer wire unit differs from ISO-4217 minor units.
+const unsupportedStripeCurrencies = new Set([
+  "BHD",
+  "IQD",
+  "ISK",
+  "JOD",
+  "KWD",
+  "LYD",
+  "MGA",
+  "OMR",
+  "TND",
+  "UGX",
+]);
+
+export function assertStripeCurrency(
+  currency: string,
+  operation: string,
+  provider: ProviderContext["connection"]["provider"],
+): void {
+  if (unsupportedStripeCurrencies.has(currency.toUpperCase()))
+    throw new PolybillError(`Stripe currency ${currency} uses a non-ISO minor-unit scale`, {
+      code: "unsupported_capability",
+      operation,
+      provider,
+      retryable: false,
+    });
+}
+
+export function decodeStripeMoney(
+  amount: unknown,
+  rawCurrency: string,
+  operation: string,
+  provider: ProviderContext["connection"]["provider"],
+): Money {
+  if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 0)
+    throw invalid(provider, operation);
+  let currency: ReturnType<typeof parseCurrency>;
+  try {
+    currency = parseCurrency(rawCurrency.toUpperCase());
+  } catch {
+    throw invalid(provider, operation);
+  }
+  assertStripeCurrency(currency, operation, provider);
+  return money(String(amount), currency);
+}
+
 function stripeError(status: number, context: ProviderContext): PolybillError {
   const code =
     status === 401
@@ -68,7 +115,7 @@ function stripeError(status: number, context: ProviderContext): PolybillError {
   return new PolybillError("Stripe rejected the request", {
     code,
     operation: "stripe.request",
-    provider: "stripe",
+    provider: context.connection.provider,
     connectionId: context.connection.id,
     retryable: status === 429 || status >= 500,
   });

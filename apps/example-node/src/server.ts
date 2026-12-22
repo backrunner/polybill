@@ -16,10 +16,18 @@ const inbox = new MemoryWebhookInbox();
 const slug = providerSlug(config.connection.provider);
 const adapters = new Map([[slug, config.adapter]]);
 const consume = createWebhookConsumer({ adapters, inbox, mappingStore: store });
+const MAX_BODY_BYTES = 256 * 1024;
 const webhook = createWebhookHandler({
   adapters,
   inbox,
-  queue: { send: (record: InboxRecord) => consume(record) },
+  maxBodyBytes: MAX_BODY_BYTES,
+  queue: {
+    send: async (record: InboxRecord) => {
+      globalThis.queueMicrotask(() => {
+        void consume(record).catch(() => undefined);
+      });
+    },
+  },
   resolver: {
     resolve: async (input) =>
       input.provider === slug &&
@@ -35,7 +43,7 @@ const webhook = createWebhookHandler({
 const billing = createPolybill({
   tenantId: config.connection.tenantId,
   connection: config.connection,
-  credentials: { apiKey: config.apiKey },
+  credentials: config.credentials,
   adapter: config.adapter,
   store,
 });
@@ -47,8 +55,12 @@ const server = createServer(async (request, response) => {
       return send(response, Response.json({ status: "ok", provider: config.connection.provider }));
     if (url.pathname === "/capabilities" && request.method === "GET")
       return send(response, Response.json(await billing.getCapabilities()));
-    if (url.pathname.startsWith("/webhooks/polybill/"))
-      return send(response, await webhook(await webRequest(request, url)));
+    if (url.pathname.startsWith("/webhooks/polybill/")) {
+      const req = await webRequest(request, url, MAX_BODY_BYTES);
+      if (req === undefined)
+        return send(response, Response.json({ code: "body_too_large" }, { status: 413 }));
+      return send(response, await webhook(req));
+    }
     return send(response, Response.json({ code: "not_found" }, { status: 404 }));
   } catch {
     return send(response, Response.json({ code: "internal_error" }, { status: 500 }));
@@ -62,13 +74,25 @@ server.listen(config.port, "127.0.0.1", () => {
   );
 });
 
-async function webRequest(request: IncomingMessage, url: URL): Promise<Request> {
+async function webRequest(
+  request: IncomingMessage,
+  url: URL,
+  maxBodyBytes: number,
+): Promise<Request | undefined> {
+  const method = request.method ?? "GET";
+  if (method === "GET" || method === "HEAD")
+    return new Request(url, { method, headers: webHeaders(request) });
   const chunks: Uint8Array[] = [];
-  for await (const chunk of request)
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+  let length = 0;
+  for await (const chunk of request) {
+    const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    length += bytes.byteLength;
+    if (length > maxBodyBytes) return undefined;
+    chunks.push(bytes);
+  }
   const body = Buffer.concat(chunks);
   return new Request(url, {
-    method: request.method ?? "GET",
+    method,
     headers: webHeaders(request),
     ...(body.byteLength === 0 ? {} : { body }),
   });

@@ -1,3 +1,4 @@
+import { PolybillError, type Environment } from "@polybill/core";
 import type { NotifyNonceStore } from "x402-paysdk/merchant";
 
 export interface X402AdapterOptions {
@@ -19,6 +20,9 @@ export interface X402AdapterOptions {
   readonly notifyToleranceSeconds?: number;
   readonly notifyMaxBodyBytes?: number;
 }
+
+const TESTNET_NETWORKS = new Set(["eip155:84532"]);
+const MAINNET_NETWORKS = new Set(["eip155:8453"]);
 
 export function assertX402Options(options: X402AdapterOptions): void {
   if (
@@ -49,6 +53,64 @@ export function assertX402Options(options: X402AdapterOptions): void {
     positiveInteger(options.notifyMaxBodyBytes, "x402 notifyMaxBodyBytes");
   if (options.trustedReceiptSigners.length === 0)
     throw new TypeError("x402 requires at least one trusted receipt signer");
+}
+
+export function assertX402Environment(
+  options: X402AdapterOptions,
+  environment: Environment,
+  operation: string,
+): void {
+  const gateway = new URL(options.gateway);
+  if (environment === "live" && gateway.protocol !== "https:")
+    throw new PolybillError("x402 live environment requires an HTTPS gateway", {
+      code: "invalid_request",
+      operation,
+      provider: "x402",
+      retryable: false,
+    });
+  const allowed = environment === "live" ? MAINNET_NETWORKS : TESTNET_NETWORKS;
+  if (!allowed.has(options.network))
+    throw new PolybillError("x402 network does not match the connection environment", {
+      code: "invalid_request",
+      operation,
+      provider: "x402",
+      retryable: false,
+    });
+}
+
+export function assertX402RefUrl(
+  value: string,
+  gateway: string,
+  environment: Environment,
+  operation: string,
+): string {
+  if (/^x402pay:\/\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]*)?$/.test(value))
+    return value;
+  let parsed: URL;
+  let base: URL;
+  try {
+    parsed = new URL(value);
+    base = new URL(gateway);
+  } catch {
+    throw invalidRefUrl(operation);
+  }
+  if (
+    parsed.origin !== base.origin ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    (environment === "live" && parsed.protocol !== "https:")
+  )
+    throw invalidRefUrl(operation);
+  return value;
+}
+
+function invalidRefUrl(operation: string): PolybillError {
+  return new PolybillError("x402 payment reference URL failed origin validation", {
+    code: "provider_response_invalid",
+    operation,
+    provider: "x402",
+    retryable: false,
+  });
 }
 
 function positiveInteger(value: number, name: string): void {

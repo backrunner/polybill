@@ -27,14 +27,27 @@ export const lemonMigration: ProviderMigrationSource = {
       "lemonSqueezy.migration.scan",
     );
     const items = arrayField(root, "data", "lemonSqueezy", "lemonSqueezy.migration.scan").map(
-      (item) => object(item, "lemonSqueezy", "lemonSqueezy.migration.scan"),
+      (item) => {
+        const entry = object(item, "lemonSqueezy", "lemonSqueezy.migration.scan");
+        const attributes = object(entry.attributes, "lemonSqueezy", "lemonSqueezy.migration.scan");
+        if (attributes.test_mode !== (context.connection.environment === "test"))
+          throw invalid("lemonSqueezy", "lemonSqueezy.migration.scan");
+        return entry;
+      },
     );
     const meta = object(root.meta, "lemonSqueezy", "lemonSqueezy.migration.scan");
     const page = object(meta.page, "lemonSqueezy", "lemonSqueezy.migration.scan");
     const current = page.currentPage;
     const last = page.lastPage;
-    if (current !== requestedPage || !Number.isSafeInteger(last) || Number(last) < requestedPage)
-      invalid("lemonSqueezy", "lemonSqueezy.migration.scan");
+    if (!Number.isSafeInteger(last) || Number(last) < 0)
+      throw invalid("lemonSqueezy", "lemonSqueezy.migration.scan");
+    if (Number(last) === 0) {
+      if (requestedPage === 1 && items.length === 0 && (current === 1 || current === 0))
+        return { items: [] };
+      throw invalid("lemonSqueezy", "lemonSqueezy.migration.scan");
+    }
+    if (current !== requestedPage || Number(last) < requestedPage)
+      throw invalid("lemonSqueezy", "lemonSqueezy.migration.scan");
     return {
       items,
       ...(Number(last) === requestedPage ? {} : { nextCursor: String(requestedPage + 1) }),

@@ -53,6 +53,7 @@ describe("Paddle refund contract", () => {
 function adjustment(id: string, status: string, total: string) {
   return {
     id,
+    action: "refund",
     transaction_id: "txn_fixture",
     currency_code: "USD",
     status,

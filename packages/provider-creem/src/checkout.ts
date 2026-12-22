@@ -1,4 +1,6 @@
 import {
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   providerIntegerAmount,
@@ -19,10 +21,11 @@ export const creemCheckout: CheckoutProvider = {
   },
   async get(context, externalId) {
     const query = new URLSearchParams({ checkout_id: externalId });
-    return result(
-      context,
-      decode((await creemRequest(context, "GET", `/v1/checkouts?${query.toString()}`)).json()),
+    const value = decode(
+      (await creemRequest(context, "GET", `/v1/checkouts?${query.toString()}`)).json(),
     );
+    if (value.externalId !== externalId) throw invalid("creem", "creem.checkout.read");
+    return result(context, value);
   },
 };
 
@@ -42,7 +45,12 @@ async function create(
       },
     );
   const line = command.lines[0];
-  if (command.lines.length !== 1 || line === undefined || line.externalPriceId === undefined)
+  if (
+    command.discount !== undefined ||
+    command.lines.length !== 1 ||
+    line === undefined ||
+    line.externalPriceId === undefined
+  )
     throw new PolybillError("Creem checkout requires exactly one mapped product", {
       code: "unsupported_capability",
       operation: "creem.checkout.create",
@@ -88,7 +96,11 @@ function decode(value: unknown): ProviderCheckoutSnapshot {
         : rawStatus === "pending" || rawStatus === "processing"
           ? "open"
           : "unknown";
-  const url = optionalString(root, "checkout_url");
+  const rawUrl = optionalString(root, "checkout_url");
+  const url =
+    rawUrl === undefined
+      ? undefined
+      : assertHostedHttpsUrl(rawUrl, "creem", "creem.checkout.decode");
   const subscription = root.subscription;
   const subscriptionId =
     subscription === undefined || subscription === null

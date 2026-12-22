@@ -11,11 +11,9 @@ export function licensingCrypto(env: WorkerEnv) {
   });
 }
 
-export async function redemptionShard(code: string): Promise<string> {
-  const digest = new Uint8Array(
-    await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(code)),
-  );
-  return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
+export async function redemptionShard(env: WorkerEnv, code: string): Promise<string> {
+  const normalized = code.replaceAll("-", "").trim().toUpperCase();
+  return licensingCrypto(env).digest(normalized);
 }
 
 function decodeKey(value: string, name: string): Uint8Array {

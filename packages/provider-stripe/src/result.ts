@@ -6,7 +6,7 @@ export function stripeResult<
   return {
     value,
     evidence: {
-      provider: "stripe",
+      provider: context.connection.provider,
       environment: context.connection.environment,
       externalId: value.externalId,
       observedAt: context.clock.now(),

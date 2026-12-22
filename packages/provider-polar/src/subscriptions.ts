@@ -1,4 +1,5 @@
 import {
+  invalid,
   object,
   assertSubscriptionIdentity,
   optionalString,
@@ -10,6 +11,7 @@ import {
   type SubscriptionProvider,
 } from "@polybill/adapter-kit";
 import {
+  PolybillError,
   assertFutureSubscriptionDate,
   assertSubscriptionItemChangePolicy,
   assertSubscriptionPausePolicy,
@@ -24,18 +26,32 @@ export function createPolarSubscriptions(
   request: PolarRequest = polarRequest,
   apiVersion: PolarApiVersion = POLAR_API_VERSION,
 ): SubscriptionProvider {
-  const update = async (context: Parameters<PolarRequest>[0], id: string, body: unknown) =>
-    polarResult(context, decode((await request(context, "PATCH", path(id), body)).json()));
+  const update = async (context: Parameters<PolarRequest>[0], id: string, body: unknown) => {
+    const snapshot = decode((await request(context, "PATCH", path(id), body)).json());
+    assertSubscriptionIdentity(snapshot.externalId, id, "polar");
+    return polarResult(context, snapshot);
+  };
   return {
     async get(context, id) {
-      return polarResult(context, decode((await request(context, "GET", path(id))).json()));
+      const snapshot = decode((await request(context, "GET", path(id))).json());
+      assertSubscriptionIdentity(snapshot.externalId, id, "polar");
+      return polarResult(context, snapshot);
     },
     async cancel(context, id, timing) {
       if (timing !== "immediately" && timing !== "period_end")
-        throw new TypeError("Invalid cancellation timing");
-      return timing === "immediately"
-        ? polarResult(context, decode((await request(context, "DELETE", path(id))).json()))
-        : update(context, id, { cancel_at_period_end: true });
+        throw new PolybillError("Invalid cancellation timing", {
+          code: "invalid_request",
+          operation: "polar.subscription.cancel",
+          provider: "polar",
+          connectionId: context.connection.id,
+          retryable: false,
+        });
+      if (timing === "immediately") {
+        const snapshot = decode((await request(context, "DELETE", path(id))).json());
+        assertSubscriptionIdentity(snapshot.externalId, id, "polar");
+        return polarResult(context, snapshot);
+      }
+      return update(context, id, { cancel_at_period_end: true });
     },
     async pause(context, id, policy) {
       assertSubscriptionPausePolicy(policy, context.clock.now());
@@ -51,7 +67,13 @@ export function createPolarSubscriptions(
     },
     async clearScheduledChange(context, id, kind) {
       if (!["cancel", "pause", "items"].includes(kind))
-        throw new TypeError("Invalid scheduled change");
+        throw new PolybillError("Invalid scheduled change", {
+          code: "invalid_request",
+          operation: "polar.subscription.clear_scheduled_change",
+          provider: "polar",
+          connectionId: context.connection.id,
+          retryable: false,
+        });
       if (kind === "items" && apiVersion === "2027-01") {
         const current = object(
           (await request(context, "GET", path(id))).json(),
@@ -59,7 +81,7 @@ export function createPolarSubscriptions(
           "polar.subscription.read",
         );
         assertSubscriptionIdentity(decode(current).externalId, id, "polar");
-        assertNoPendingDiscount(current);
+        assertNoPendingProviderChange(current);
       }
       return update(
         context,
@@ -93,9 +115,9 @@ export function createPolarSubscriptions(
       );
       const snapshot = decode(current);
       assertSubscriptionIdentity(snapshot.externalId, id, "polar");
-      if (apiVersion === "2027-01") assertNoPendingDiscount(current);
+      if (apiVersion === "2027-01") assertNoPendingProviderChange(current);
       const currentItem = snapshot.items[0];
-      if (currentItem === undefined) throw new TypeError("Missing subscription item");
+      if (currentItem === undefined) throw invalid("polar", "polar.subscription.decode");
       const proration_behavior =
         input.policy.timing === "period_end"
           ? "next_period"
@@ -195,10 +217,17 @@ function pendingUpdate(root: Readonly<Record<string, unknown>>) {
     : object(root.pending_update, "polar", "polar.subscription.decode");
 }
 
-function assertNoPendingDiscount(root: Readonly<Record<string, unknown>>) {
+function assertNoPendingProviderChange(root: Readonly<Record<string, unknown>>) {
   const pending = pendingUpdate(root);
-  if (pending?.discount_id != null || pending?.discount_unset === true)
-    throw subscriptionUnsupported("polar", "The pending provider change includes a discount");
+  if (
+    pending?.discount_id != null ||
+    pending?.discount_unset === true ||
+    pending?.catalog_migration_id != null
+  )
+    throw subscriptionUnsupported(
+      "polar",
+      "The pending provider change includes a discount or catalog migration",
+    );
 }
 
 function status(value: string): SubscriptionStatus | "unknown" {

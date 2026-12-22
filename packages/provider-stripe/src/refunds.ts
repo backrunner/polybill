@@ -1,16 +1,20 @@
 import {
+  invalid,
   object,
   stringField,
+  type ProviderContext,
   type ProviderRefundSnapshot,
   type RefundProvider,
 } from "@polybill/adapter-kit";
-import { money, parseCurrency } from "@polybill/core";
-import { stripeRequest } from "./client.js";
+import { assertStripeCurrency, decodeStripeMoney, stripeRequest } from "./client.js";
 import { stripeResult } from "./result.js";
 
-export const stripeRefunds: RefundProvider = {
+export const stripeRefunds = {
   async create(context, input) {
     const body = new URLSearchParams({ payment_intent: input.externalPaymentId });
+    const currencyToCheck = input.amount?.currency ?? input.expectedAmount?.currency;
+    if (currencyToCheck !== undefined)
+      assertStripeCurrency(currencyToCheck, "stripe.refund.create", context.connection.provider);
     if (input.amount !== undefined) body.set("amount", input.amount.amount);
     if (
       input.reason !== undefined &&
@@ -18,35 +22,40 @@ export const stripeRefunds: RefundProvider = {
     )
       body.set("reason", input.reason);
     for (const [key, value] of Object.entries(input.metadata)) body.set(`metadata[${key}]`, value);
-    return stripeResult(
+    const snapshot = decodeRefund(
       context,
-      decodeRefund((await stripeRequest(context, "POST", "/v1/refunds", body)).json()),
+      (await stripeRequest(context, "POST", "/v1/refunds", body)).json(),
     );
+    if (snapshot.externalPaymentId !== input.externalPaymentId)
+      throw invalid(context.connection.provider, "stripe.refund.create");
+    return stripeResult(context, snapshot);
   },
   async get(context, externalId) {
-    return stripeResult(
+    const snapshot = decodeRefund(
       context,
-      decodeRefund(
-        (
-          await stripeRequest(context, "GET", `/v1/refunds/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+      (await stripeRequest(context, "GET", `/v1/refunds/${encodeURIComponent(externalId)}`)).json(),
     );
+    if (snapshot.externalId !== externalId)
+      throw invalid(context.connection.provider, "stripe.refund.read");
+    return stripeResult(context, snapshot);
   },
-};
+} satisfies RefundProvider;
 
-function decodeRefund(value: unknown): ProviderRefundSnapshot {
-  const root = object(value, "stripe", "stripe.refund.decode");
-  const amount = root.amount;
-  if (!Number.isSafeInteger(amount) || Number(amount) < 0)
-    throw new TypeError("Stripe refund amount is invalid");
-  const rawStatus = stringField(root, "status", "stripe", "stripe.refund.decode");
+function decodeRefund(context: ProviderContext, value: unknown): ProviderRefundSnapshot {
+  const provider = context.connection.provider;
+  const operation = "stripe.refund.decode";
+  const root = object(value, provider, operation);
+  if (root.livemode !== undefined && root.livemode !== (context.connection.environment === "live"))
+    throw invalid(provider, operation);
+  const rawStatus = stringField(root, "status", provider, operation);
   return {
-    externalId: stringField(root, "id", "stripe", "stripe.refund.decode"),
-    externalPaymentId: stringField(root, "payment_intent", "stripe", "stripe.refund.decode"),
-    amount: money(
-      String(amount),
-      parseCurrency(stringField(root, "currency", "stripe", "stripe.refund.decode").toUpperCase()),
+    externalId: stringField(root, "id", provider, operation),
+    externalPaymentId: stringField(root, "payment_intent", provider, operation),
+    amount: decodeStripeMoney(
+      root.amount,
+      stringField(root, "currency", provider, operation),
+      operation,
+      provider,
     ),
     status:
       rawStatus === "pending" ||

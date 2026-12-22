@@ -21,6 +21,7 @@ polybill/
 |   |-- provider-waffo/
 |   |-- provider-lemonsqueezy/
 |   |-- provider-paddle/
+|   |-- provider-fastspring/
 |   |-- provider-x402/
 |   |-- store-memory/
 |   |-- store-d1/

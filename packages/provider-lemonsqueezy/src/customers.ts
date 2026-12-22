@@ -1,8 +1,11 @@
 import {
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   stringField,
   type CustomerProvider,
+  type ProviderContext,
   type ProviderCustomerSnapshot,
 } from "@polybill/adapter-kit";
 import { lemonRequest } from "./client.js";
@@ -10,49 +13,54 @@ import { lemonResult } from "./result.js";
 
 export const lemonCustomers: CustomerProvider = {
   async get(context, externalId) {
-    return lemonResult(
+    const value = decode(
       context,
-      decode(
-        (await lemonRequest(context, "GET", `/customers/${encodeURIComponent(externalId)}`)).json(),
-      ),
+      (await lemonRequest(context, "GET", `/customers/${encodeURIComponent(externalId)}`)).json(),
     );
+    if (value.externalId !== externalId)
+      throw invalid("lemonSqueezy", "lemonSqueezy.customer.read");
+    return lemonResult(context, value);
   },
   async update(context, externalId, input) {
-    return lemonResult(
+    const value = decode(
       context,
-      decode(
-        (
-          await lemonRequest(context, "PATCH", `/customers/${encodeURIComponent(externalId)}`, {
-            data: {
-              type: "customers",
-              id: externalId,
-              attributes: {
-                ...(input.name === undefined ? {} : { name: input.name }),
-                ...(input.email === undefined ? {} : { email: input.email }),
-                ...(input.metadata === undefined ? {} : { custom_data: input.metadata }),
-              },
+      (
+        await lemonRequest(context, "PATCH", `/customers/${encodeURIComponent(externalId)}`, {
+          data: {
+            type: "customers",
+            id: externalId,
+            attributes: {
+              ...(input.name === undefined ? {} : { name: input.name }),
+              ...(input.email === undefined ? {} : { email: input.email }),
+              ...(input.metadata === undefined ? {} : { custom_data: input.metadata }),
             },
-          })
-        ).json(),
-      ),
+          },
+        })
+      ).json(),
     );
+    if (value.externalId !== externalId)
+      throw invalid("lemonSqueezy", "lemonSqueezy.customer.update");
+    return lemonResult(context, value);
   },
   async portal(context, externalId) {
     const root = jsonApiData(
       (await lemonRequest(context, "GET", `/customers/${encodeURIComponent(externalId)}`)).json(),
       "lemonSqueezy.customer.portal.decode",
     );
+    const id = stringField(root, "id", "lemonSqueezy", "lemonSqueezy.customer.portal.decode");
+    if (id !== externalId) throw invalid("lemonSqueezy", "lemonSqueezy.customer.portal.decode");
     const attributes = object(
       root.attributes,
       "lemonSqueezy",
       "lemonSqueezy.customer.portal.decode",
     );
+    if (attributes.test_mode !== (context.connection.environment === "test"))
+      throw invalid("lemonSqueezy", "lemonSqueezy.customer.portal.decode");
     const urls = object(attributes.urls, "lemonSqueezy", "lemonSqueezy.customer.portal.decode");
     return lemonResult(context, {
       externalId,
-      url: stringField(
-        urls,
-        "customer_portal",
+      url: assertHostedHttpsUrl(
+        stringField(urls, "customer_portal", "lemonSqueezy", "lemonSqueezy.customer.portal.decode"),
         "lemonSqueezy",
         "lemonSqueezy.customer.portal.decode",
       ),
@@ -60,9 +68,11 @@ export const lemonCustomers: CustomerProvider = {
   },
 };
 
-function decode(value: unknown): ProviderCustomerSnapshot {
+function decode(context: ProviderContext, value: unknown): ProviderCustomerSnapshot {
   const root = jsonApiData(value, "lemonSqueezy.customer.decode");
   const attributes = object(root.attributes, "lemonSqueezy", "lemonSqueezy.customer.decode");
+  if (attributes.test_mode !== (context.connection.environment === "test"))
+    throw invalid("lemonSqueezy", "lemonSqueezy.customer.decode");
   const email = optionalString(attributes, "email");
   const name = optionalString(attributes, "name");
   return {

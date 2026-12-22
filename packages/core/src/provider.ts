@@ -1,7 +1,17 @@
 import type { ConnectionId, TenantId } from "./ids.js";
 
 export type ProviderName =
-  "stripe" | "dodo" | "polar" | "creem" | "waffo" | "lemonSqueezy" | "paddle" | "x402" | "fake";
+  | "stripe"
+  | "stripe-managed-payments"
+  | "fastspring"
+  | "dodo"
+  | "polar"
+  | "creem"
+  | "waffo"
+  | "lemonSqueezy"
+  | "paddle"
+  | "x402"
+  | "fake";
 
 export type Environment = "test" | "live";
 

@@ -27,7 +27,7 @@ const adapters = [
   createX402Adapter({
     gateway: "https://pay.example",
     payTo: "0x1111111111111111111111111111111111111111",
-    network: "eip155:8453",
+    network: "eip155:84532",
     settlement: {
       kind: "fixed",
       pricingCurrency: "USD",

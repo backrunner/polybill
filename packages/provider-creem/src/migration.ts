@@ -27,14 +27,14 @@ export const creemMigration: ProviderMigrationSource = {
       object(item, "creem", "creem.migration.scan"),
     );
     const pagination = object(root.pagination, "creem", "creem.migration.scan");
-    if (pagination.current_page !== page) invalid("creem", "creem.migration.scan");
+    if (pagination.current_page !== page) throw invalid("creem", "creem.migration.scan");
     const next = pagination.next_page;
     if (
       next !== null &&
       next !== undefined &&
       (!Number.isSafeInteger(next) || Number(next) <= page)
     )
-      invalid("creem", "creem.migration.scan");
+      throw invalid("creem", "creem.migration.scan");
     return {
       items,
       ...(next === null || next === undefined ? {} : { nextCursor: String(next) }),

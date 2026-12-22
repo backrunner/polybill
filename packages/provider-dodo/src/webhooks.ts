@@ -22,7 +22,13 @@ export const dodoWebhooks: WebhookProvider = {
       .filter(Boolean)
       .filter((value) => value.startsWith("v1,"))
       .map((value) => value.slice(3));
-    if (messageId === null || timestampText === null || signatures.length === 0)
+    if (
+      messageId === null ||
+      messageId.length === 0 ||
+      timestampText === null ||
+      signatures.length === 0 ||
+      input.secret.active.length === 0
+    )
       throw signatureError("dodo");
     const timestamp = Number(timestampText);
     assertWebhookTimestamp(timestamp, input.now, 300, "dodo");
@@ -31,6 +37,7 @@ export const dodoWebhooks: WebhookProvider = {
     const previous =
       !active &&
       input.secret.previous !== undefined &&
+      input.secret.previous.length > 0 &&
       (await standardMatches(input.secret.previous, signatures, message));
     if (!active && !previous) throw signatureError("dodo");
     const keyId = active ? input.secret.activeKeyId : input.secret.previousKeyId;
@@ -45,6 +52,7 @@ export const dodoWebhooks: WebhookProvider = {
     };
   },
   decode(event) {
+    if (event.provider !== "dodo") throw signatureError("dodo");
     const root = decodeRoot(event.rawBody);
     const payload = object(root.data, "dodo", "dodo.webhook.decode");
     const type = optionalString(root, "type") ?? "unknown";
@@ -61,6 +69,7 @@ export const dodoWebhooks: WebhookProvider = {
     };
   },
   async map(event, context) {
+    if (context.connection.provider !== "dodo") throw signatureError("dodo");
     const mapping = mappingFor(event.type);
     const externalId = event.externalIds.object;
     if (mapping === undefined || externalId === undefined)
@@ -102,6 +111,7 @@ async function standardMatches(
   } catch {
     return false;
   }
+  if (key.byteLength === 0) return false;
   for (const signature of signatures)
     if (await verifyHmacBase64(key, message, signature)) return true;
   return false;

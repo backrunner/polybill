@@ -1,4 +1,6 @@
 import {
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   stringField,
@@ -17,12 +19,11 @@ export function createPolarCheckout(request: PolarRequest = polarRequest): Check
       return create(request, context, command);
     },
     async get(context, externalId) {
-      return result(
-        context,
-        decode(
-          (await request(context, "GET", `/v1/checkouts/${encodeURIComponent(externalId)}`)).json(),
-        ),
+      const value = decode(
+        (await request(context, "GET", `/v1/checkouts/${encodeURIComponent(externalId)}`)).json(),
       );
+      if (value.externalId !== externalId) throw invalid("polar", "polar.checkout.read");
+      return result(context, value);
     },
   };
 }
@@ -32,6 +33,14 @@ async function create(
   context: ProviderContext,
   command: ProviderCheckoutCommand,
 ): Promise<ProviderOperationResult<ProviderCheckoutSnapshot>> {
+  if (command.discount !== undefined)
+    throw new PolybillError("Polar checkout discounts are unsupported", {
+      code: "unsupported_capability",
+      operation: "polar.checkout.create",
+      provider: "polar",
+      connectionId: context.connection.id,
+      retryable: false,
+    });
   if (command.lines.length !== 1)
     throw new PolybillError(
       "Polar checkout products are alternatives; a canonical cart requires exactly one product",
@@ -93,7 +102,11 @@ function decode(value: unknown): ProviderCheckoutSnapshot {
           : rawStatus === "open" || rawStatus === "confirmed"
             ? "open"
             : "unknown";
-  const url = optionalString(root, "url");
+  const rawUrl = optionalString(root, "url");
+  const url =
+    rawUrl === undefined
+      ? undefined
+      : assertHostedHttpsUrl(rawUrl, "polar", "polar.checkout.decode");
   const expiresAt = optionalString(root, "expires_at");
   return {
     externalId: stringField(root, "id", "polar", "polar.checkout.decode"),

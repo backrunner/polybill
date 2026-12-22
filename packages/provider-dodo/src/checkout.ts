@@ -1,4 +1,6 @@
 import {
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   providerIntegerAmount,
@@ -20,7 +22,7 @@ export const dodoCheckout: CheckoutProvider = {
     const value = decodeStatus(
       (await dodoRequest(context, "GET", `/checkouts/${encodeURIComponent(externalId)}`)).json(),
     );
-    if (value.externalId !== externalId) throw new TypeError("Dodo checkout ID mismatch");
+    if (value.externalId !== externalId) throw invalid("dodo", "dodo.checkout.read");
     if (value.status !== "complete" || value.externalPaymentId === undefined)
       return result(context, value);
     const payment = object(
@@ -36,9 +38,16 @@ export const dodoCheckout: CheckoutProvider = {
     );
     if (
       payment.payment_id !== value.externalPaymentId ||
-      payment.checkout_session_id !== externalId
+      payment.checkout_session_id !== externalId ||
+      (payment.status !== undefined && payment.status !== "succeeded")
     )
-      throw new TypeError("Dodo payment does not belong to this checkout");
+      throw new PolybillError("Dodo payment does not belong to this checkout", {
+        code: "provider_response_invalid",
+        operation: "dodo.checkout.payment",
+        provider: "dodo",
+        connectionId: context.connection.id,
+        retryable: false,
+      });
     const ids: unknown =
       payment.subscription_ids ??
       (typeof payment.subscription_id === "string" ? [payment.subscription_id] : []);
@@ -47,7 +56,7 @@ export const dodoCheckout: CheckoutProvider = {
       ids.some((id: unknown) => typeof id !== "string" || id.length === 0) ||
       new Set(ids).size !== ids.length
     )
-      throw new TypeError("Dodo subscription references are invalid");
+      throw invalid("dodo", "dodo.checkout.payment");
     return result(context, { ...value, externalSubscriptionIds: ids as string[] });
   },
 };
@@ -56,6 +65,15 @@ async function create(
   context: ProviderContext,
   command: ProviderCheckoutCommand,
 ): Promise<ProviderOperationResult<ProviderCheckoutSnapshot>> {
+  if (command.discount !== undefined)
+    throw new PolybillError("Dodo checkout discounts are unsupported", {
+      code: "unsupported_capability",
+      operation: "dodo.checkout.create",
+      provider: "dodo",
+      connectionId: context.connection.id,
+      retryable: false,
+    });
+  const hasCustomAmount = command.lines.some((line) => line.price.kind === "custom");
   const productCart = command.lines.map((line) => {
     if (line.externalPriceId === undefined)
       throw new PolybillError("Dodo checkout requires a mapped catalog product", {
@@ -75,6 +93,7 @@ async function create(
   });
   const response = await dodoRequest(context, "POST", "/checkouts", {
     product_cart: productCart,
+    ...(hasCustomAmount ? { billing_currency: command.total.currency } : {}),
     return_url: command.successUrl,
     cancel_url: command.cancelUrl,
     metadata: { ...command.metadata, polybill_order_id: command.orderId },
@@ -85,7 +104,9 @@ async function create(
         : { customer: { email: command.customerEmail } }),
   });
   const root = object(response.json(), "dodo", "dodo.checkout.decode");
-  const url = optionalString(root, "checkout_url");
+  const rawUrl = optionalString(root, "checkout_url");
+  const url =
+    rawUrl === undefined ? undefined : assertHostedHttpsUrl(rawUrl, "dodo", "dodo.checkout.decode");
   const externalPaymentId = optionalString(root, "payment_id");
   const value: ProviderCheckoutSnapshot = {
     externalId: stringField(root, "session_id", "dodo", "dodo.checkout.decode"),

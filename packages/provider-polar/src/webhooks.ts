@@ -23,7 +23,13 @@ export const polarWebhooks: WebhookProvider = {
       .filter(Boolean)
       .filter((value) => value.startsWith("v1,"))
       .map((value) => value.slice(3));
-    if (id === null || timestampText === null || signatures.length === 0)
+    if (
+      id === null ||
+      id.length === 0 ||
+      timestampText === null ||
+      signatures.length === 0 ||
+      input.secret.active.length === 0
+    )
       throw signatureError("polar");
     const timestamp = Number(timestampText);
     assertWebhookTimestamp(timestamp, input.now, 300, "polar");
@@ -32,6 +38,7 @@ export const polarWebhooks: WebhookProvider = {
     const previous =
       !active &&
       input.secret.previous !== undefined &&
+      input.secret.previous.length > 0 &&
       (await matchesPolarSecret(input.secret.previous, signatures, message));
     if (!active && !previous) throw signatureError("polar");
     const keyId = active ? input.secret.activeKeyId : input.secret.previousKeyId;
@@ -46,6 +53,7 @@ export const polarWebhooks: WebhookProvider = {
     };
   },
   decode(event) {
+    if (event.provider !== "polar") throw signatureError("polar");
     const root = decodeRoot(event.rawBody);
     if (!supportsPolarWebhookVersion(root.api_version))
       return {
@@ -71,6 +79,7 @@ export const polarWebhooks: WebhookProvider = {
     };
   },
   async map(event, context) {
+    if (context.connection.provider !== "polar") throw signatureError("polar");
     const mapping = mappingFor(event.type, event.payload);
     const externalId = event.externalIds.object;
     if (mapping === undefined || externalId === undefined)
@@ -126,6 +135,7 @@ async function matchesPolarSecret(
   } catch {
     return false;
   }
+  if (key.byteLength === 0) return false;
   for (const signature of signatures)
     if (await verifyHmacBase64(key, message, signature)) return true;
   return false;

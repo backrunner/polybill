@@ -1,13 +1,15 @@
 import {
+  invalid,
   object,
   optionalString,
   stringField,
   type CatalogProvider,
+  type ProviderContext,
   type ProviderPriceSnapshot,
   type ProviderProductSnapshot,
 } from "@polybill/adapter-kit";
-import { money, parseCurrency, type PriceModel } from "@polybill/core";
-import { stripeRequest } from "./client.js";
+import { PolybillError, type PriceModel } from "@polybill/core";
+import { assertStripeCurrency, decodeStripeMoney, stripeRequest } from "./client.js";
 import { stripeResult } from "./result.js";
 
 export const stripeCatalog: CatalogProvider = {
@@ -21,18 +23,18 @@ export const stripeCatalog: CatalogProvider = {
     );
     return stripeResult(
       context,
-      decodeProduct((await stripeRequest(context, "POST", "/v1/products", body)).json()),
+      decodeProduct(context, (await stripeRequest(context, "POST", "/v1/products", body)).json()),
     );
   },
   async getProduct(context, externalId) {
-    return stripeResult(
+    const snapshot = decodeProduct(
       context,
-      decodeProduct(
-        (
-          await stripeRequest(context, "GET", `/v1/products/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+      (
+        await stripeRequest(context, "GET", `/v1/products/${encodeURIComponent(externalId)}`)
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("stripe", "stripe.product.read");
+    return stripeResult(context, snapshot);
   },
   async updateProduct(context, externalId, input) {
     const body = metadata(
@@ -42,81 +44,82 @@ export const stripeCatalog: CatalogProvider = {
       }),
       input.metadata ?? {},
     );
-    return stripeResult(
+    const snapshot = decodeProduct(
       context,
-      decodeProduct(
-        (
-          await stripeRequest(
-            context,
-            "POST",
-            `/v1/products/${encodeURIComponent(externalId)}`,
-            body,
-          )
-        ).json(),
-      ),
+      (
+        await stripeRequest(context, "POST", `/v1/products/${encodeURIComponent(externalId)}`, body)
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("stripe", "stripe.product.update");
+    return stripeResult(context, snapshot);
   },
   async archiveProduct(context, externalId) {
-    return stripeResult(
+    const snapshot = decodeProduct(
       context,
-      decodeProduct(
-        (
-          await stripeRequest(
-            context,
-            "POST",
-            `/v1/products/${encodeURIComponent(externalId)}`,
-            new URLSearchParams({ active: "false" }),
-          )
-        ).json(),
-      ),
+      (
+        await stripeRequest(
+          context,
+          "POST",
+          `/v1/products/${encodeURIComponent(externalId)}`,
+          new URLSearchParams({ active: "false" }),
+        )
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("stripe", "stripe.product.archive");
+    return stripeResult(context, snapshot);
   },
   async createPrice(context, input) {
     const body = encodePrice(input.externalProductId, input.model, input.taxBehavior);
     for (const [key, value] of Object.entries(input.metadata)) body.set(`metadata[${key}]`, value);
     return stripeResult(
       context,
-      decodePrice((await stripeRequest(context, "POST", "/v1/prices", body)).json()),
+      decodePrice(context, (await stripeRequest(context, "POST", "/v1/prices", body)).json()),
     );
   },
   async getPrice(context, externalId) {
-    return stripeResult(
+    const snapshot = decodePrice(
       context,
-      decodePrice(
-        (
-          await stripeRequest(context, "GET", `/v1/prices/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+      (await stripeRequest(context, "GET", `/v1/prices/${encodeURIComponent(externalId)}`)).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("stripe", "stripe.price.read");
+    return stripeResult(context, snapshot);
   },
   async retirePrice(context, externalId) {
-    return stripeResult(
+    const snapshot = decodePrice(
       context,
-      decodePrice(
-        (
-          await stripeRequest(
-            context,
-            "POST",
-            `/v1/prices/${encodeURIComponent(externalId)}`,
-            new URLSearchParams({ active: "false" }),
-          )
-        ).json(),
-      ),
+      (
+        await stripeRequest(
+          context,
+          "POST",
+          `/v1/prices/${encodeURIComponent(externalId)}`,
+          new URLSearchParams({ active: "false" }),
+        )
+      ).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("stripe", "stripe.price.retire");
+    return stripeResult(context, snapshot);
   },
 };
 
 function encodePrice(product: string, model: PriceModel, taxBehavior: string): URLSearchParams {
   const body = new URLSearchParams({ product, tax_behavior: taxBehavior });
   if (model.kind === "free") {
+    assertStripeCurrency(model.currency, "stripe.price.create", "stripe");
     body.set("currency", model.currency.toLowerCase());
     body.set("unit_amount", "0");
     return body;
   }
   if (model.kind === "custom" || model.kind === "metered")
-    throw new TypeError(
+    throw new PolybillError(
       "Stripe reusable price mapper does not support custom or metered models yet",
+      {
+        code: "unsupported_capability",
+        operation: "stripe.price.create",
+        provider: "stripe",
+        retryable: false,
+      },
     );
+  assertStripeCurrency(model.unit.currency, "stripe.price.create", "stripe");
   body.set("currency", model.unit.currency.toLowerCase());
   body.set("unit_amount", model.unit.amount);
   if (model.kind === "recurring" || model.kind === "seat") {
@@ -126,8 +129,10 @@ function encodePrice(product: string, model: PriceModel, taxBehavior: string): U
   return body;
 }
 
-function decodeProduct(value: unknown): ProviderProductSnapshot {
+function decodeProduct(context: ProviderContext, value: unknown): ProviderProductSnapshot {
   const root = object(value, "stripe", "stripe.product.decode");
+  if (root.livemode !== undefined && root.livemode !== (context.connection.environment === "live"))
+    throw invalid("stripe", "stripe.product.decode");
   const active = root.active;
   const description = optionalString(root, "description");
   return {
@@ -139,19 +144,21 @@ function decodeProduct(value: unknown): ProviderProductSnapshot {
   };
 }
 
-function decodePrice(value: unknown): ProviderPriceSnapshot {
+function decodePrice(context: ProviderContext, value: unknown): ProviderPriceSnapshot {
   const root = object(value, "stripe", "stripe.price.decode");
-  const currency = parseCurrency(
-    stringField(root, "currency", "stripe", "stripe.price.decode").toUpperCase(),
+  if (root.livemode !== undefined && root.livemode !== (context.connection.environment === "live"))
+    throw invalid("stripe", "stripe.price.decode");
+  const unit = decodeStripeMoney(
+    root.unit_amount,
+    stringField(root, "currency", "stripe", "stripe.price.decode"),
+    "stripe.price.decode",
+    "stripe",
   );
-  const amount = root.unit_amount;
-  if (!Number.isSafeInteger(amount) || Number(amount) < 0)
-    throw new TypeError("Stripe price unit amount is invalid");
   const recurring = root.recurring;
   const model: PriceModel =
     recurring === null || recurring === undefined
-      ? { kind: "one_time", unit: money(String(amount), currency) }
-      : recurringModel(recurring, String(amount), currency);
+      ? { kind: "one_time", unit }
+      : recurringModel(recurring, unit);
   const active = root.active;
   return {
     externalId: stringField(root, "id", "stripe", "stripe.price.decode"),
@@ -162,11 +169,7 @@ function decodePrice(value: unknown): ProviderPriceSnapshot {
   };
 }
 
-function recurringModel(
-  value: unknown,
-  amount: string,
-  currency: ReturnType<typeof parseCurrency>,
-): PriceModel {
+function recurringModel(value: unknown, unit: ReturnType<typeof decodeStripeMoney>): PriceModel {
   const root = object(value, "stripe", "stripe.price.decode");
   const interval = stringField(root, "interval", "stripe", "stripe.price.decode");
   const count = root.interval_count;
@@ -175,10 +178,10 @@ function recurringModel(
     !Number.isSafeInteger(count) ||
     Number(count) < 1
   )
-    throw new TypeError("Stripe recurring interval is invalid");
+    throw invalid("stripe", "stripe.price.decode");
   return {
     kind: "recurring",
-    unit: money(amount, currency),
+    unit,
     interval: { unit: interval as "day" | "week" | "month" | "year", count: Number(count) },
   };
 }

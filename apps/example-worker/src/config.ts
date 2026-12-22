@@ -1,15 +1,16 @@
-import type { ProviderAdapter } from "@polybill/adapter-kit";
+import type { ProviderAdapter, ResolvedCredentials } from "@polybill/adapter-kit";
 import { parseId, type ConnectionRef, type Environment, type ProviderName } from "@polybill/core";
 import { createCreemAdapter } from "@polybill/provider-creem";
 import { createDodoAdapter } from "@polybill/provider-dodo";
+import { createFastSpringAdapter } from "@polybill/provider-fastspring";
 import { createLemonSqueezyAdapter } from "@polybill/provider-lemonsqueezy";
 import { createPaddleAdapter } from "@polybill/provider-paddle";
 import { createPolarAdapter } from "@polybill/provider-polar";
-import { createStripeAdapter } from "@polybill/provider-stripe";
+import { createStripeAdapter, createStripeManagedPaymentsAdapter } from "@polybill/provider-stripe";
 import { createWaffoAdapter } from "@polybill/provider-waffo";
 import { createX402Adapter } from "@polybill/provider-x402";
 import { D1X402NonceStore } from "@polybill/store-d1";
-import { providerSlug } from "@polybill/webhooks";
+import { providerName, providerSlug } from "@polybill/webhooks";
 import type { WorkerEnv } from "./bindings.js";
 
 type ConfiguredProvider = Exclude<ProviderName, "fake">;
@@ -34,6 +35,10 @@ function adapterFor(env: WorkerEnv, connection: ConfiguredConnection): ProviderA
   switch (connection.provider) {
     case "stripe":
       return createStripeAdapter();
+    case "stripe-managed-payments":
+      return createStripeManagedPaymentsAdapter();
+    case "fastspring":
+      return createFastSpringAdapter();
     case "dodo":
       return createDodoAdapter();
     case "polar":
@@ -73,10 +78,39 @@ function adapterFor(env: WorkerEnv, connection: ConfiguredConnection): ProviderA
 }
 
 function provider(value: string): ConfiguredProvider {
-  if (value === "lemon-squeezy" || value === "lemonSqueezy") return "lemonSqueezy";
-  if (["stripe", "dodo", "polar", "creem", "waffo", "paddle", "x402"].includes(value))
-    return value as Exclude<ConfiguredProvider, "lemonSqueezy">;
+  const name = providerName(value === "lemonSqueezy" ? "lemon-squeezy" : value);
+  if (name !== undefined && name !== "fake") return name;
   throw new TypeError("POLYBILL_PROVIDER is invalid");
+}
+
+export function configuredCredentials(
+  env: WorkerEnv,
+  connection: ConnectionRef,
+): ResolvedCredentials {
+  const apiKey = required(env.POLYBILL_API_KEY, "POLYBILL_API_KEY");
+  if (connection.provider === "fastspring")
+    return {
+      environment: connection.environment,
+      username: required(env.POLYBILL_FASTSPRING_USERNAME, "POLYBILL_FASTSPRING_USERNAME"),
+      password: apiKey,
+      checkoutPath: required(
+        env.POLYBILL_FASTSPRING_CHECKOUT_PATH,
+        "POLYBILL_FASTSPRING_CHECKOUT_PATH",
+      ),
+      commercialTermsRef: required(
+        env.POLYBILL_COMMERCIAL_TERMS_REF,
+        "POLYBILL_COMMERCIAL_TERMS_REF",
+      ),
+    };
+  if (connection.provider === "stripe-managed-payments")
+    return {
+      apiKey,
+      managedPaymentsTermsRef: required(
+        env.POLYBILL_COMMERCIAL_TERMS_REF,
+        "POLYBILL_COMMERCIAL_TERMS_REF",
+      ),
+    };
+  return { apiKey };
 }
 
 function environment(value: string): Environment {

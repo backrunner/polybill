@@ -15,7 +15,7 @@ import { parseIsoDateTime } from "@polybill/core";
 export const paddleWebhooks: WebhookProvider = {
   async verify(input) {
     const header = input.headers.get("paddle-signature");
-    if (header === null) throw signatureError("paddle");
+    if (header === null || input.secret.active.length === 0) throw signatureError("paddle");
     const parts = header.split(";").map((part) => part.trim());
     const timestampText = parts.find((part) => part.startsWith("ts="))?.slice(3);
     const signatures = parts.filter((part) => part.startsWith("h1=")).map((part) => part.slice(3));
@@ -26,10 +26,12 @@ export const paddleWebhooks: WebhookProvider = {
     const previous =
       !active &&
       input.secret.previous !== undefined &&
+      input.secret.previous.length > 0 &&
       (await matches(input.secret.previous, signatures, message));
     if (!active && !previous) throw signatureError("paddle");
     const root = decodeRoot(input.rawBody);
     const id = stringField(root, "event_id", "paddle", "paddle.webhook.decode");
+    if (id.length === 0) throw signatureError("paddle");
     const keyId = active ? input.secret.activeKeyId : input.secret.previousKeyId;
     return {
       provider: "paddle",
@@ -42,6 +44,7 @@ export const paddleWebhooks: WebhookProvider = {
     };
   },
   decode(event) {
+    if (event.provider !== "paddle") throw signatureError("paddle");
     const root = decodeRoot(event.rawBody);
     const payload = object(root.data, "paddle", "paddle.webhook.decode");
     const occurredAt = optionalString(root, "occurred_at");
@@ -56,6 +59,7 @@ export const paddleWebhooks: WebhookProvider = {
     };
   },
   async map(event, context) {
+    if (context.connection.provider !== "paddle") throw signatureError("paddle");
     const mapping = mappingFor(event.type);
     const externalId = event.externalIds.object;
     if (mapping === undefined || externalId === undefined)
@@ -108,8 +112,8 @@ function mappingFor(
   type: string,
 ): { readonly type: string; readonly aggregate: string } | undefined {
   const map: Readonly<Record<string, { readonly type: string; readonly aggregate: string }>> = {
-    "transaction.completed": { type: "payment.succeeded.v1", aggregate: "order" },
-    "transaction.payment_failed": { type: "payment.failed.v1", aggregate: "order" },
+    "transaction.completed": { type: "payment.succeeded.v1", aggregate: "payment" },
+    "transaction.payment_failed": { type: "payment.failed.v1", aggregate: "payment" },
     "subscription.activated": { type: "subscription.changed.v1", aggregate: "subscription" },
     "subscription.trialing": { type: "subscription.changed.v1", aggregate: "subscription" },
     "subscription.paused": { type: "subscription.changed.v1", aggregate: "subscription" },

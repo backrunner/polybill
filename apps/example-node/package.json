@@ -13,6 +13,7 @@
     "@polybill/core": "workspace:^",
     "@polybill/provider-creem": "workspace:^",
     "@polybill/provider-dodo": "workspace:^",
+    "@polybill/provider-fastspring": "workspace:^",
     "@polybill/provider-lemonsqueezy": "workspace:^",
     "@polybill/provider-paddle": "workspace:^",
     "@polybill/provider-polar": "workspace:^",

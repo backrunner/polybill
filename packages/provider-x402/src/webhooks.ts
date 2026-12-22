@@ -1,11 +1,24 @@
-import { canonicalWebhookEvent, signatureError, type WebhookProvider } from "@polybill/adapter-kit";
-import { PolybillError, parseIsoDateTime } from "@polybill/core";
+import {
+  canonicalWebhookEvent,
+  epochSecondsToIso,
+  signatureError,
+  type WebhookProvider,
+} from "@polybill/adapter-kit";
+import { PolybillError } from "@polybill/core";
 import { verifySettlementNotify, type SettlementNotify } from "x402-paysdk/merchant";
-import type { X402AdapterOptions } from "./config.js";
+import { assertX402Environment, type X402AdapterOptions } from "./config.js";
 
 export function createX402Webhooks(options: X402AdapterOptions): WebhookProvider {
   return {
     async verify(input) {
+      assertX402Environment(options, input.environment, "webhook.verify");
+      if (input.secret.active.length === 0) throw signatureError("x402");
+      if (
+        input.secret.previous !== undefined &&
+        (input.secret.previousKeyId === undefined ||
+          input.secret.previousKeyId === input.secret.activeKeyId)
+      )
+        throw signatureError("x402");
       const keys: Record<string, string> = {
         [input.secret.activeKeyId]: input.secret.active,
       };
@@ -22,8 +35,11 @@ export function createX402Webhooks(options: X402AdapterOptions): WebhookProvider
       );
       if (!result.ok) throw verificationError(result.reason);
       if (
-        options.expectedMerchantId !== undefined &&
-        result.notify.merchantId !== options.expectedMerchantId
+        (options.expectedMerchantId !== undefined &&
+          result.notify.merchantId !== options.expectedMerchantId) ||
+        result.notify.network !== options.network ||
+        (result.notify.event === "payment.settled" &&
+          result.notify.payTo.toLowerCase() !== options.payTo.toLowerCase())
       )
         throw signatureError("x402");
       const providerEventId = `${result.notify.event}:${result.notify.merchantId}:${result.notify.refId}:${result.notify.nonce}`;
@@ -38,6 +54,7 @@ export function createX402Webhooks(options: X402AdapterOptions): WebhookProvider
       };
     },
     decode(event) {
+      if (event.provider !== "x402") throw signatureError("x402");
       const notify = decodeVerifiedNotify(event.rawBody);
       return {
         type: notify.event,
@@ -48,34 +65,71 @@ export function createX402Webhooks(options: X402AdapterOptions): WebhookProvider
           ...(notify.invoiceId === undefined ? {} : { order: notify.invoiceId }),
           ...(notify.event === "payment.settled" ? { transaction: notify.txHash } : {}),
         },
-        occurredAt: parseIsoDateTime(new Date(notify.timestamp * 1000).toISOString()),
+        occurredAt: epochSecondsToIso(notify.timestamp, "x402", "x402.webhook.decode"),
         payload: notify,
       };
     },
     async map(event, context) {
-      const externalId = event.externalIds.payment ?? event.externalIds.ref;
-      const entityType = event.type === "refund.settled" ? "refund" : "payment";
-      const id =
-        externalId === undefined
-          ? undefined
-          : await context.lookup.findCanonicalId({
-              tenantId: context.tenantId,
-              connectionId: context.connection.id,
-              entityType,
-              externalId,
-            });
+      if (context.connection.provider !== "x402") throw signatureError("x402");
+      if (event.type === "payment.settled") {
+        let entityType: "payment" | "checkout" = "payment";
+        let id =
+          event.externalIds.payment === undefined
+            ? undefined
+            : await context.lookup.findCanonicalId({
+                tenantId: context.tenantId,
+                connectionId: context.connection.id,
+                entityType: "payment",
+                externalId: event.externalIds.payment,
+              });
+        if (id === undefined && event.externalIds.ref !== undefined) {
+          id = await context.lookup.findCanonicalId({
+            tenantId: context.tenantId,
+            connectionId: context.connection.id,
+            entityType: "checkout",
+            externalId: event.externalIds.ref,
+          });
+          if (id !== undefined) entityType = "checkout";
+        }
+        return [
+          await canonicalWebhookEvent({
+            event,
+            context,
+            type:
+              id === undefined ? "unmapped_provider_event.v1" : "payment.settlement_observed.v1",
+            aggregateType: id === undefined ? "connection" : entityType,
+            aggregateId: id ?? context.connection.id,
+          }),
+        ];
+      }
+      if (event.type === "refund.settled") {
+        const externalId = event.externalIds.payment ?? event.externalIds.ref;
+        const id =
+          externalId === undefined
+            ? undefined
+            : await context.lookup.findCanonicalId({
+                tenantId: context.tenantId,
+                connectionId: context.connection.id,
+                entityType: "refund",
+                externalId,
+              });
+        return [
+          await canonicalWebhookEvent({
+            event,
+            context,
+            type: id === undefined ? "unmapped_provider_event.v1" : "refund.settlement_observed.v1",
+            aggregateType: id === undefined ? "connection" : "refund",
+            aggregateId: id ?? context.connection.id,
+          }),
+        ];
+      }
       return [
         await canonicalWebhookEvent({
           event,
           context,
-          type:
-            id === undefined
-              ? "unmapped_provider_event.v1"
-              : event.type === "payment.settled"
-                ? "payment.settlement_observed.v1"
-                : "refund.settlement_observed.v1",
-          aggregateType: id === undefined ? "connection" : entityType,
-          aggregateId: id ?? context.connection.id,
+          type: "unmapped_provider_event.v1",
+          aggregateType: "connection",
+          aggregateId: context.connection.id,
         }),
       ];
     },

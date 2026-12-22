@@ -101,6 +101,11 @@ Paddle Billing exposes only the full-refund command in this adapter. A partial a
 with `unsupported_capability` before any provider request; it must never be silently converted to a
 full refund.
 
+The refund create port receives the canonical remaining balance as `expectedAmount` for a full
+refund and the requested amount for a partial refund. Adapters with provider-calculated tax,
+store credit or a different refund basis use it to reject a mismatched full refund before the
+mutation. The explicit `amount` field continues to distinguish partial from full.
+
 `dispute.read` remains explicitly unsupported until a canonical Dispute aggregate, mapping, and
 reconciliation port exist. Provider dispute webhooks must be retained as verified raw evidence and
 reported as `unmapped_provider_event.v1`; they must not be coerced into payment failure or refund

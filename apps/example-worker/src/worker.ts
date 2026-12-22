@@ -3,7 +3,7 @@ import { D1ApplicationStore, D1WebhookInbox } from "@polybill/store-d1";
 import { createWebhookConsumer, createWebhookHandler, providerSlug } from "@polybill/webhooks";
 import { createPolybill } from "polybill";
 import type { QueueBatch, WorkerEnv } from "./bindings.js";
-import { configuredAdapters, connectionFromEnv } from "./config.js";
+import { configuredAdapters, configuredCredentials, connectionFromEnv } from "./config.js";
 import { redemptionShard } from "./crypto.js";
 import {
   deserializeInboxRecord,
@@ -26,7 +26,7 @@ const worker = {
       const billing = createPolybill({
         tenantId: connection.tenantId,
         connection,
-        credentials: { apiKey: env.POLYBILL_API_KEY },
+        credentials: configuredCredentials(env, connection),
         adapter,
         store: new D1ApplicationStore(env.POLYBILL_DB),
       });
@@ -36,7 +36,7 @@ const worker = {
       try {
         const input = redeemInput(await request.json());
         const id = env.REDEMPTION_COORDINATOR.idFromName(
-          `${env.POLYBILL_TENANT_ID}:${await redemptionShard(input.code)}`,
+          `${env.POLYBILL_TENANT_ID}:${await redemptionShard(env, input.code)}`,
         );
         return env.REDEMPTION_COORDINATOR.get(id).fetch(
           new Request("https://redemption.internal/redeem", {
@@ -74,6 +74,8 @@ export default worker;
 
 function webhookHandler(env: WorkerEnv) {
   const connection = connectionFromEnv(env);
+  if (!env.POLYBILL_WEBHOOK_SECRET || env.POLYBILL_WEBHOOK_SECRET.length === 0)
+    throw new TypeError("POLYBILL_WEBHOOK_SECRET is required");
   return createWebhookHandler({
     adapters: configuredAdapters(env),
     inbox: new D1WebhookInbox(env.POLYBILL_DB),

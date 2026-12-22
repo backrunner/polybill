@@ -1,4 +1,6 @@
 import {
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   stringField,
@@ -8,6 +10,7 @@ import {
   type ProviderContext,
   type ProviderOperationResult,
 } from "@polybill/adapter-kit";
+import { PolybillError } from "@polybill/core";
 import { paddleRequest } from "./client.js";
 
 export const paddleCheckout: CheckoutProvider = {
@@ -15,14 +18,13 @@ export const paddleCheckout: CheckoutProvider = {
     return create(context, command);
   },
   async get(context, externalId) {
-    return result(
-      context,
-      decode(
-        (
-          await paddleRequest(context, "GET", `/transactions/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+    const value = decode(
+      (
+        await paddleRequest(context, "GET", `/transactions/${encodeURIComponent(externalId)}`)
+      ).json(),
     );
+    if (value.externalId !== externalId) throw invalid("paddle", "paddle.checkout.read");
+    return result(context, value);
   },
 };
 
@@ -30,6 +32,14 @@ async function create(
   context: ProviderContext,
   command: ProviderCheckoutCommand,
 ): Promise<ProviderOperationResult<ProviderCheckoutSnapshot>> {
+  if (command.discount !== undefined)
+    throw new PolybillError("Paddle checkout discounts are unsupported", {
+      code: "unsupported_capability",
+      operation: "paddle.checkout.create",
+      provider: "paddle",
+      connectionId: context.connection.id,
+      retryable: false,
+    });
   const items = command.lines.map((line) =>
     line.externalPriceId === undefined
       ? {
@@ -88,7 +98,11 @@ function decode(value: unknown): ProviderCheckoutSnapshot {
     data.checkout === null || data.checkout === undefined
       ? undefined
       : object(data.checkout, "paddle", "paddle.transaction.decode");
-  const url = checkout === undefined ? undefined : optionalString(checkout, "url");
+  const rawUrl = checkout === undefined ? undefined : optionalString(checkout, "url");
+  const url =
+    rawUrl === undefined
+      ? undefined
+      : assertHostedHttpsUrl(rawUrl, "paddle", "paddle.transaction.decode");
   return {
     externalId: stringField(data, "id", "paddle", "paddle.transaction.decode"),
     externalSubscriptionIds:

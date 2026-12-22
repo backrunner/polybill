@@ -24,7 +24,7 @@ const connection: ConnectionRef = {
   id: parseId<"ConnectionId">("conn_x4020001", "conn"),
   tenantId,
   provider: "x402",
-  environment: "test",
+  environment: "live",
 };
 
 describe("x402 adapter contract", () => {
@@ -110,7 +110,7 @@ describe("x402 adapter contract", () => {
       rawBody: new TextEncoder().encode(body),
       headers,
       secret: { active: "notify-secret", activeKeyId: "kid-test" },
-      environment: "test" as const,
+      environment: "live" as const,
       now: parseIsoDateTime(new Date(NOW_SECONDS * 1000).toISOString()),
     };
     const firstInboxAttempt = await adapter.webhooks.verify({

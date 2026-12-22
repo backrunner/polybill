@@ -1,4 +1,7 @@
 import {
+  arrayField,
+  assertHostedHttpsUrl,
+  invalid,
   object,
   optionalString,
   stringField,
@@ -62,12 +65,22 @@ async function create(
     orderMerchantExternalId: command.orderId,
   });
   const root = object(response.json(), "waffo", "waffo.checkout.decode");
+  if (
+    root.errors !== undefined &&
+    arrayField(root, "errors", "waffo", "waffo.checkout.decode").length > 0
+  )
+    throw invalid("waffo", "waffo.checkout.decode");
   const data = object(root.data, "waffo", "waffo.checkout.decode");
   const expiresAt = optionalString(data, "expiresAt");
   const value: ProviderCheckoutSnapshot = {
     externalId: stringField(data, "sessionId", "waffo", "waffo.checkout.decode"),
     status: "open",
-    url: stringField(data, "checkoutUrl", "waffo", "waffo.checkout.decode"),
+    url: assertHostedHttpsUrl(
+      stringField(data, "checkoutUrl", "waffo", "waffo.checkout.decode"),
+      "waffo",
+      "waffo.checkout.decode",
+      (url) => url.origin === "https://pancake.waffo.ai" || url.hostname.endsWith(".waffo.ai"),
+    ),
     ...(expiresAt === undefined ? {} : { expiresAt: parseIsoDateTime(expiresAt) }),
     rawStatus: "created",
   };

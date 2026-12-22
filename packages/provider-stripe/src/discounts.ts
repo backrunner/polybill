@@ -1,12 +1,15 @@
 import {
   arrayField,
+  epochSecondsToIso,
+  invalid,
   object,
   stringField,
   type DiscountProvider,
+  type ProviderContext,
   type ProviderDiscountSnapshot,
 } from "@polybill/adapter-kit";
-import { money, parseIsoDateTime } from "@polybill/core";
-import { stripeRequest } from "./client.js";
+import { PolybillError } from "@polybill/core";
+import { assertStripeCurrency, decodeStripeMoney, stripeRequest } from "./client.js";
 import { stripeResult } from "./result.js";
 
 export const stripeDiscounts: DiscountProvider = {
@@ -14,18 +17,16 @@ export const stripeDiscounts: DiscountProvider = {
     assertSupported(input.discount);
     return stripeResult(
       context,
-      decode((await stripeRequest(context, "POST", "/v1/coupons", encode(input))).json()),
+      decode(context, (await stripeRequest(context, "POST", "/v1/coupons", encode(input))).json()),
     );
   },
   async get(context, externalId) {
-    return stripeResult(
+    const snapshot = decode(
       context,
-      decode(
-        (
-          await stripeRequest(context, "GET", `/v1/coupons/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+      (await stripeRequest(context, "GET", `/v1/coupons/${encodeURIComponent(externalId)}`)).json(),
     );
+    if (snapshot.externalId !== externalId) throw invalid("stripe", "stripe.discount.read");
+    return stripeResult(context, snapshot);
   },
 };
 
@@ -43,6 +44,7 @@ function encode(input: Parameters<NonNullable<DiscountProvider["create"]>>[1]): 
       : { max_redemptions: String(discount.maxRedemptions) }),
   });
   if (discount.value.kind === "fixed") {
+    assertStripeCurrency(discount.value.amount.currency, "stripe.discount.create", "stripe");
     body.set("amount_off", discount.value.amount.amount);
     body.set("currency", discount.value.amount.currency.toLowerCase());
   } else {
@@ -60,13 +62,21 @@ function assertSupported(
     discount.maxRedemptionsPerCustomer !== undefined ||
     discount.eligibleCustomerRefs.length > 0
   )
-    throw new TypeError(
+    throw new PolybillError(
       "Stripe coupons cannot represent discount start time, customer allowlists, or per-customer limits",
+      {
+        code: "unsupported_capability",
+        operation: "stripe.discount.create",
+        provider: "stripe",
+        retryable: false,
+      },
     );
 }
 
-function decode(value: unknown): ProviderDiscountSnapshot {
+function decode(context: ProviderContext, value: unknown): ProviderDiscountSnapshot {
   const root = object(value, "stripe", "stripe.discount.decode");
+  if (root.livemode !== undefined && root.livemode !== (context.connection.environment === "live"))
+    throw invalid("stripe", "stripe.discount.decode");
   const redeemBy = root.redeem_by;
   const appliesToValue = root.applies_to;
   const externalProductIds =
@@ -88,8 +98,8 @@ function decode(value: unknown): ProviderDiscountSnapshot {
     status: root.valid === true ? "active" : root.valid === false ? "unavailable" : "unknown",
     externalProductIds,
     ...(maxRedemptions === undefined ? {} : { maxRedemptions }),
-    ...(typeof redeemBy === "number" && Number.isSafeInteger(redeemBy) && redeemBy > 0
-      ? { expiresAt: parseIsoDateTime(new Date(redeemBy * 1000).toISOString()) }
+    ...(redeemBy !== undefined && redeemBy !== null
+      ? { expiresAt: epochSecondsToIso(redeemBy, "stripe", "stripe.discount.decode") }
       : {}),
     rawStatus: String(root.valid),
   };
@@ -101,9 +111,11 @@ function decodeValue(root: Readonly<Record<string, unknown>>): ProviderDiscountS
       throw invalidDiscount();
     return {
       kind: "fixed",
-      amount: money(
-        String(root.amount_off),
-        stringField(root, "currency", "stripe", "stripe.discount.decode").toUpperCase(),
+      amount: decodeStripeMoney(
+        root.amount_off,
+        stringField(root, "currency", "stripe", "stripe.discount.decode"),
+        "stripe.discount.decode",
+        "stripe",
       ),
     };
   }
@@ -133,6 +145,6 @@ function optionalPositiveInteger(value: unknown): number | undefined {
   return Number(value);
 }
 
-function invalidDiscount(): TypeError {
-  return new TypeError("Stripe discount response is invalid");
+function invalidDiscount(): PolybillError {
+  return invalid("stripe", "stripe.discount.decode");
 }

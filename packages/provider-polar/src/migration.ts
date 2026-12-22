@@ -30,18 +30,24 @@ export function createPolarMigration(
         object(item, "polar", "polar.migration.scan"),
       );
       const pagination = object(root.pagination, "polar", "polar.migration.scan");
+      const totalCount = pagination.total_count;
+      const maxPage = pagination.max_page;
       if (
-        !Number.isSafeInteger(pagination.total_count) ||
-        Number(pagination.total_count) < 0 ||
-        !Number.isSafeInteger(pagination.max_page) ||
-        Number(pagination.max_page) < requestedPage
+        !Number.isSafeInteger(totalCount) ||
+        Number(totalCount) < 0 ||
+        !Number.isSafeInteger(maxPage) ||
+        Number(maxPage) < 0
       )
-        invalid("polar", "polar.migration.scan");
+        throw invalid("polar", "polar.migration.scan");
+      if (Number(maxPage) === 0) {
+        if (requestedPage === 1 && items.length === 0 && Number(totalCount) === 0)
+          return { items: [] };
+        throw invalid("polar", "polar.migration.scan");
+      }
+      if (Number(maxPage) < requestedPage) throw invalid("polar", "polar.migration.scan");
       return {
         items,
-        ...(Number(pagination.max_page) === requestedPage
-          ? {}
-          : { nextCursor: String(requestedPage + 1) }),
+        ...(Number(maxPage) === requestedPage ? {} : { nextCursor: String(requestedPage + 1) }),
       };
     },
   };

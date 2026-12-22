@@ -1,4 +1,5 @@
 import {
+  invalid,
   object,
   assertSubscriptionIdentity,
   optionalString,
@@ -55,30 +56,25 @@ export const dodoSubscriptions: SubscriptionProvider = {
         addons: preservedAddons(current.addons),
       },
     );
-    return dodoResult(
-      context,
-      decode(
-        (
-          await dodoRequest(context, "GET", `/subscriptions/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+    const updated = decode(
+      (
+        await dodoRequest(context, "GET", `/subscriptions/${encodeURIComponent(externalId)}`)
+      ).json(),
     );
+    assertSubscriptionIdentity(updated.externalId, externalId, "dodo");
+    return dodoResult(context, updated);
   },
   async clearScheduledChange(context, externalId, kind) {
     if (kind === "cancel") {
-      return dodoResult(
-        context,
-        decode(
-          (
-            await dodoRequest(
-              context,
-              "PATCH",
-              `/subscriptions/${encodeURIComponent(externalId)}`,
-              { cancel_at_next_billing_date: false },
-            )
-          ).json(),
-        ),
+      const updated = decode(
+        (
+          await dodoRequest(context, "PATCH", `/subscriptions/${encodeURIComponent(externalId)}`, {
+            cancel_at_next_billing_date: false,
+          })
+        ).json(),
       );
+      assertSubscriptionIdentity(updated.externalId, externalId, "dodo");
+      return dodoResult(context, updated);
     }
     if (kind !== "items")
       throw subscriptionUnsupported("dodo", "Dodo has no scheduled pause to clear");
@@ -87,41 +83,38 @@ export const dodoSubscriptions: SubscriptionProvider = {
       "DELETE",
       `/subscriptions/${encodeURIComponent(externalId)}/change-plan/scheduled`,
     );
-    return dodoResult(
-      context,
-      decode(
-        (
-          await dodoRequest(context, "GET", `/subscriptions/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+    const updated = decode(
+      (
+        await dodoRequest(context, "GET", `/subscriptions/${encodeURIComponent(externalId)}`)
+      ).json(),
     );
+    assertSubscriptionIdentity(updated.externalId, externalId, "dodo");
+    return dodoResult(context, updated);
   },
   async get(context, externalId) {
-    return dodoResult(
-      context,
-      decode(
-        (
-          await dodoRequest(context, "GET", `/subscriptions/${encodeURIComponent(externalId)}`)
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await dodoRequest(context, "GET", `/subscriptions/${encodeURIComponent(externalId)}`)
+      ).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "dodo");
+    return dodoResult(context, snapshot);
   },
   async cancel(context, externalId, timing) {
-    return dodoResult(
-      context,
-      decode(
-        (
-          await dodoRequest(
-            context,
-            "PATCH",
-            `/subscriptions/${encodeURIComponent(externalId)}`,
-            timing === "immediately"
-              ? { status: "cancelled", cancel_reason: "cancelled_by_merchant" }
-              : { cancel_at_next_billing_date: true },
-          )
-        ).json(),
-      ),
+    const snapshot = decode(
+      (
+        await dodoRequest(
+          context,
+          "PATCH",
+          `/subscriptions/${encodeURIComponent(externalId)}`,
+          timing === "immediately"
+            ? { status: "cancelled", cancel_reason: "cancelled_by_merchant" }
+            : { cancel_at_next_billing_date: true },
+        )
+      ).json(),
     );
+    assertSubscriptionIdentity(snapshot.externalId, externalId, "dodo");
+    return dodoResult(context, snapshot);
   },
   async pause(context, externalId, policy) {
     assertSubscriptionPausePolicy(policy, context.clock.now());
@@ -135,7 +128,7 @@ export const dodoSubscriptions: SubscriptionProvider = {
 
 function preservedAddons(value: unknown) {
   if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) throw new TypeError("Invalid Dodo add-ons");
+  if (!Array.isArray(value)) throw invalid("dodo", "dodo.subscription.read");
   return value.map((entry) => {
     const addon = object(entry, "dodo", "dodo.subscription.read");
     return {
@@ -150,16 +143,15 @@ async function lifecycle(
   externalId: string,
   status: "paused" | "active",
 ) {
-  return dodoResult(
-    context,
-    decode(
-      (
-        await dodoRequest(context, "PATCH", `/subscriptions/${encodeURIComponent(externalId)}`, {
-          status,
-        })
-      ).json(),
-    ),
+  const snapshot = decode(
+    (
+      await dodoRequest(context, "PATCH", `/subscriptions/${encodeURIComponent(externalId)}`, {
+        status,
+      })
+    ).json(),
   );
+  assertSubscriptionIdentity(snapshot.externalId, externalId, "dodo");
+  return dodoResult(context, snapshot);
 }
 
 function assertPausePolicy(connectionId: ConnectionId, policy: SubscriptionPausePolicy): void {
@@ -183,11 +175,13 @@ function decode(value: unknown): ProviderSubscriptionSnapshot {
   const customer = object(root.customer, "dodo", "dodo.subscription.decode");
   const quantity = root.quantity;
   if (!Number.isSafeInteger(quantity) || Number(quantity) < 1)
-    throw new TypeError("Dodo subscription quantity is invalid");
+    throw invalid("dodo", "dodo.subscription.decode");
   const pending =
     root.scheduled_change == null
       ? undefined
       : object(root.scheduled_change, "dodo", "dodo.subscription.decode");
+  const previousBillingDate = optionalString(root, "previous_billing_date");
+  const nextBillingDate = optionalString(root, "next_billing_date");
   const trialEnd = optionalString(root, "trial_end");
   return {
     externalId: stringField(root, "subscription_id", "dodo", "dodo.subscription.decode"),
@@ -199,12 +193,12 @@ function decode(value: unknown): ProviderSubscriptionSnapshot {
         quantity: Number(quantity),
       },
     ],
-    currentPeriodStart: parseIsoDateTime(
-      stringField(root, "previous_billing_date", "dodo", "dodo.subscription.decode"),
-    ),
-    currentPeriodEnd: parseIsoDateTime(
-      stringField(root, "next_billing_date", "dodo", "dodo.subscription.decode"),
-    ),
+    ...(previousBillingDate === undefined
+      ? {}
+      : { currentPeriodStart: parseIsoDateTime(previousBillingDate) }),
+    ...(nextBillingDate === undefined
+      ? {}
+      : { currentPeriodEnd: parseIsoDateTime(nextBillingDate) }),
     cancelAtPeriodEnd: root.cancel_at_next_billing_date === true,
     ...(trialEnd === undefined ? {} : { trialEnd: parseIsoDateTime(trialEnd) }),
     ...(pending === undefined
