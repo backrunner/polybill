@@ -28,9 +28,24 @@ describe("D1 durable billing store", () => {
   let store: D1BillingStore;
   beforeEach(async () => {
     mf = new Miniflare({
-      modules: true,
-      script: "export default { fetch() { return new Response('ok') } }",
-      d1Databases: { DB: "billing" },
+      workers: [
+        {
+          config: {
+            name: "billing",
+            compatibilityDate: "2026-12-01",
+            manifest: {
+              mainModule: "worker.mjs",
+              modules: {
+                "worker.mjs": {
+                  type: "esm",
+                  contents: "export default { fetch() { return new Response('ok') } }",
+                },
+              },
+            },
+            env: { DB: { type: "d1", id: "billing" } },
+          },
+        },
+      ],
     });
     const db = await mf.getD1Database("DB");
     const sql = await readFile(

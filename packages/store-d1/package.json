@@ -30,7 +30,7 @@
   },
   "devDependencies": {
     "@polybill/testing": "workspace:^",
-    "miniflare": "3.20250718.3",
-    "vitest": "4.1.11"
+    "miniflare": "5.20261217.1",
+    "vitest": "4.1.12"
   }
 }

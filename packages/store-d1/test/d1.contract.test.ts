@@ -41,9 +41,24 @@ describe("D1 control-plane contract", () => {
 
   beforeEach(async () => {
     miniflare = new Miniflare({
-      modules: true,
-      script: "export default { fetch() { return new Response('ok') } }",
-      d1Databases: { DB: "polybill-test" },
+      workers: [
+        {
+          config: {
+            name: "d1-contract",
+            compatibilityDate: "2026-12-01",
+            manifest: {
+              mainModule: "worker.mjs",
+              modules: {
+                "worker.mjs": {
+                  type: "esm",
+                  contents: "export default { fetch() { return new Response('ok') } }",
+                },
+              },
+            },
+            env: { DB: { type: "d1", id: "polybill-test" } },
+          },
+        },
+      ],
     });
     const binding = await miniflare.getD1Database("DB");
     db = binding;
@@ -94,6 +109,8 @@ describe("D1 control-plane contract", () => {
     await binding.exec(await migration("0009_inbox_scope.sql"));
     await binding.exec(await migration("0010_migration_reports.sql"));
     await binding.exec(await migration("0011_inbox_dispatch.sql"));
+    await binding.exec(await migration("0012_billing_workflows.sql"));
+    await binding.exec(await migration("0013_financial_hardening.sql"));
   });
 
   afterEach(async () => {
@@ -156,9 +173,24 @@ describe("D1 control-plane contract", () => {
 
   it("upgrades the legacy inbox and scopes duplicate delivery keys", async () => {
     const legacyMiniflare = new Miniflare({
-      modules: true,
-      script: "export default { fetch() { return new Response('ok') } }",
-      d1Databases: { DB: "polybill-legacy-inbox" },
+      workers: [
+        {
+          config: {
+            name: "d1-legacy-inbox",
+            compatibilityDate: "2026-12-01",
+            manifest: {
+              mainModule: "worker.mjs",
+              modules: {
+                "worker.mjs": {
+                  type: "esm",
+                  contents: "export default { fetch() { return new Response('ok') } }",
+                },
+              },
+            },
+            env: { DB: { type: "d1", id: "polybill-legacy-inbox" } },
+          },
+        },
+      ],
     });
     try {
       const legacyDb = await legacyMiniflare.getD1Database("DB");
@@ -765,6 +797,147 @@ describe("D1 control-plane contract", () => {
     await expect(
       store.getReconciliationCheckpoint({ tenantId, connectionId, stream: "mutable" }),
     ).resolves.toEqual({ cursor: "customer:cust_reconcile01", sequence: 2 });
+  });
+
+  it("isolates outbox events across tenants and ignores duplicate markApplied", async () => {
+    const inbox = new D1WebhookInbox(db);
+    const otherTenant = parseId<"TenantId">("ten_otheroutbox", "ten");
+    const otherConn = parseId<"ConnectionId">("conn_otheroutbox", "conn");
+    const eventId = parseId<"EventId">("evt_shared01", "evt");
+    const first = inboxRecord(tenantId, connectionId, "test", "stripe:outbox-iso-1");
+    const second = inboxRecord(otherTenant, otherConn, "test", "stripe:outbox-iso-1");
+    expect(await inbox.claim(first)).toBe("claimed");
+    expect(await inbox.claim(second)).toBe("claimed");
+    const makeEvent = (t: typeof tenantId, c: typeof connectionId) => ({
+      id: eventId,
+      type: "payment.succeeded.v1",
+      schemaVersion: 1 as const,
+      tenantId: t,
+      connectionId: c,
+      provider: "stripe" as const,
+      environment: "test" as const,
+      aggregate: { type: "payment", id: "pay_1" },
+      evidenceRef: parseId<"EvidenceId">("evi_outbox01", "evi"),
+      occurredAt: now,
+      observedAt: now,
+      data: {},
+    });
+    await inbox.markApplied(first, [makeEvent(tenantId, connectionId)]);
+    // Duplicate markApplied after applied must be a safe no-op.
+    await inbox.markApplied(first, [makeEvent(tenantId, connectionId)]);
+    // Distinct tenant writing same (eventId, destination) must not collide.
+    await inbox.markApplied(second, [makeEvent(otherTenant, otherConn)]);
+    const count = await db
+      .prepare("SELECT COUNT(*) AS count FROM polybill_outbox WHERE event_id = ?")
+      .bind(eventId)
+      .first<{ count: number }>();
+    expect(count?.count).toBe(2);
+  });
+
+  it("isolates discount redemptions across test and live environments and honors retired price snapshots", async () => {
+    const store = new D1ApplicationStore(db);
+    const price = fixturePrice();
+    await db
+      .prepare(
+        "INSERT INTO polybill_catalog_prices (tenant_id, price_id, sku_id, version, value) VALUES (?, ?, ?, ?, ?)",
+      )
+      .bind(tenantId, price.id, price.skuId, price.version, JSON.stringify(price))
+      .run();
+    await store.commitResource({
+      tenantId,
+      connectionId,
+      provider: "stripe",
+      entityType: "price",
+      entityId: price.id,
+      value: { ...price, status: "retired" },
+      occurredAt: now,
+    });
+    await expect(store.getPrice(tenantId, price.id)).resolves.toMatchObject({ status: "retired" });
+
+    const discount = await new DiscountService({
+      tenantId,
+      store,
+      crypto: createWebCryptoPort(),
+      ids: new DeterministicIds(),
+      clock: new VirtualClock(now),
+    }).create({
+      idempotencyKey: parseIdempotencyKey("d1-env-iso-discount"),
+      code: "ENVISO",
+      name: "Env isolation",
+      value: { kind: "percentage", basisPoints: 1000 },
+      maxRedemptions: 1,
+    });
+    const testRes = await store.reserveDiscount({
+      tenantId,
+      connectionId,
+      environment: "test",
+      discountId: discount.id,
+      reservationId: parseId<"DiscountRedemptionId">("dred_env_test", "dred"),
+      idempotencyKey: parseIdempotencyKey("env-iso-test"),
+      payloadHash: "hash-env-test",
+      maxRedemptions: 1,
+      reservedAt: now,
+    });
+    expect(testRes.kind).toBe("reserved");
+    const liveRes = await store.reserveDiscount({
+      tenantId,
+      connectionId,
+      environment: "live",
+      discountId: discount.id,
+      reservationId: parseId<"DiscountRedemptionId">("dred_env_live", "dred"),
+      idempotencyKey: parseIdempotencyKey("env-iso-live"),
+      payloadHash: "hash-env-live",
+      maxRedemptions: 1,
+      reservedAt: now,
+    });
+    expect(liveRes.kind).toBe("reserved");
+
+    // Atomic CAS commitResources must roll back all writes when expectedPreviousValue mismatches.
+    const paymentId = parseId<"PaymentId">("pay_cas_test01", "pay");
+    const initialPayment = {
+      id: paymentId,
+      status: "succeeded",
+      refundedAmount: money("0", "USD"),
+    };
+    await store.commitResource({
+      tenantId,
+      connectionId,
+      provider: "stripe",
+      entityType: "payment",
+      entityId: paymentId,
+      value: initialPayment,
+      occurredAt: now,
+    });
+    const staleExpected = { ...initialPayment, refundedAmount: money("100", "USD") };
+    const orphanRefundId = parseId<"RefundId">("ref_orphan01", "ref");
+    await expect(
+      store.commitResources([
+        {
+          tenantId,
+          connectionId,
+          provider: "stripe",
+          entityType: "refund",
+          entityId: orphanRefundId,
+          externalId: "re_orphan_1",
+          value: { id: orphanRefundId, status: "succeeded" },
+          occurredAt: now,
+        },
+        {
+          tenantId,
+          connectionId,
+          provider: "stripe",
+          entityType: "payment",
+          entityId: paymentId,
+          expectedPreviousValue: staleExpected,
+          value: { ...initialPayment, refundedAmount: money("500", "USD") },
+          occurredAt: now,
+        },
+      ]),
+    ).rejects.toMatchObject({ code: "conflict", retryable: true });
+    await expect(store.getResource(tenantId, "refund", orphanRefundId)).resolves.toBeUndefined();
+    await expect(store.getResource(tenantId, "payment", paymentId)).resolves.toEqual(
+      initialPayment,
+    );
   });
 });
 

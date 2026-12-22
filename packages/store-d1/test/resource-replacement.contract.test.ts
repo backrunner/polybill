@@ -23,9 +23,24 @@ describe("D1 version-checked resource replacement", () => {
   let db: D1DatabaseLike;
   beforeEach(async () => {
     miniflare = new Miniflare({
-      modules: true,
-      script: "export default { fetch() { return new Response('ok') } }",
-      d1Databases: { DB: "snapshot-cas" },
+      workers: [
+        {
+          config: {
+            name: "snapshot-cas",
+            compatibilityDate: "2026-12-01",
+            manifest: {
+              mainModule: "worker.mjs",
+              modules: {
+                "worker.mjs": {
+                  type: "esm",
+                  contents: "export default { fetch() { return new Response('ok') } }",
+                },
+              },
+            },
+            env: { DB: { type: "d1", id: "snapshot-cas" } },
+          },
+        },
+      ],
     });
     const binding = await miniflare.getD1Database("DB");
     db = binding;

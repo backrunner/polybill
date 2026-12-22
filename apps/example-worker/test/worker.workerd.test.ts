@@ -1,4 +1,5 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHmac } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -65,11 +66,23 @@ describe("example Worker in workerd", () => {
       conditions: ["workerd", "worker", "import"],
     });
     miniflare = new Miniflare({
-      rootPath: temporary,
-      modules: true,
-      modulesRoot: temporary,
-      scriptPath: "worker.mjs",
-      compatibilityDate: "2026-07-30",
+      workers: [
+        {
+          config: {
+            name: "moderation",
+            compatibilityDate: "2026-12-01",
+            manifest: {
+              mainModule: "worker.mjs",
+              modules: {
+                "worker.mjs": {
+                  type: "esm",
+                  contents: await readFile(join(temporary, "worker.mjs"), "utf8"),
+                },
+              },
+            },
+          },
+        },
+      ],
     });
     const response = await miniflare.dispatchFetch("https://worker.test/moderation", {
       method: "POST",
@@ -81,37 +94,56 @@ describe("example Worker in workerd", () => {
 
   it("ingests a signed webhook through Queue and serializes voucher redemption with a DO", async () => {
     temporary = await mkdtemp(join(tmpdir(), "polybill-worker-"));
-    const bundle = join(temporary, "worker.mjs");
-    await build({
-      entryPoints: [new URL("../src/worker.ts", import.meta.url).pathname],
-      outfile: bundle,
-      bundle: true,
-      format: "esm",
-      platform: "browser",
-      target: "es2023",
-      conditions: ["workerd", "worker", "import"],
-      sourcemap: false,
-    });
+    await bundleExampleWorker(temporary);
     miniflare = new Miniflare({
-      rootPath: temporary,
-      modules: true,
-      modulesRoot: temporary,
-      scriptPath: "worker.mjs",
-      compatibilityDate: "2026-07-30",
-      bindings: {
-        POLYBILL_TENANT_ID: tenantId,
-        POLYBILL_CONNECTION_ID: connectionId,
-        POLYBILL_PROVIDER: "creem",
-        POLYBILL_ENVIRONMENT: "test",
-        POLYBILL_API_KEY: "creem_test_fixture_api_key",
-        POLYBILL_WEBHOOK_SECRET: "creem_fixture_webhook_secret",
-        POLYBILL_DIGEST_KEY: base64(digestKey),
-        POLYBILL_ENCRYPTION_KEY: base64(encryptionKey),
-      },
-      d1Databases: { POLYBILL_DB: "polybill-example-test" },
-      queueProducers: { POLYBILL_WEBHOOK_QUEUE: "polybill-webhooks" },
-      queueConsumers: { "polybill-webhooks": { maxBatchSize: 1, maxBatchTimeout: 1 } },
-      durableObjects: { REDEMPTION_COORDINATOR: "VoucherRedemptionCoordinator" },
+      workers: [
+        {
+          config: {
+            name: "example-worker",
+            compatibilityDate: "2026-12-01",
+            manifest: {
+              mainModule: "worker.mjs",
+              modules: {
+                "worker.mjs": {
+                  type: "esm",
+                  contents: await readFile(join(temporary, "worker.mjs"), "utf8"),
+                },
+              },
+            },
+            env: {
+              POLYBILL_TENANT_ID: { type: "text", value: tenantId },
+              POLYBILL_CONNECTION_ID: { type: "text", value: connectionId },
+              POLYBILL_PROVIDER: { type: "text", value: "creem" },
+              POLYBILL_ENVIRONMENT: { type: "text", value: "test" },
+              POLYBILL_API_KEY: { type: "text", value: "creem_test_fixture_api_key" },
+              POLYBILL_WEBHOOK_SECRET: { type: "text", value: "creem_fixture_webhook_secret" },
+              POLYBILL_DIGEST_KEY: { type: "text", value: base64(digestKey) },
+              POLYBILL_ENCRYPTION_KEY: { type: "text", value: base64(encryptionKey) },
+              POLYBILL_DB: { type: "d1", id: "polybill-example-test" },
+              POLYBILL_WEBHOOK_QUEUE: { type: "queue", name: "polybill-webhooks" },
+              REDEMPTION_COORDINATOR: {
+                type: "durable-object",
+                worker: "example-worker",
+                exportName: "VoucherRedemptionCoordinator",
+              },
+            },
+            exports: {
+              VoucherRedemptionCoordinator: {
+                type: "durable-object",
+                storage: "sqlite",
+              },
+            },
+            triggers: [
+              {
+                type: "queue",
+                name: "polybill-webhooks",
+                maxBatchSize: 1,
+                maxBatchTimeout: 1,
+              },
+            ],
+          },
+        },
+      ],
     });
     const db = await miniflare.getD1Database("POLYBILL_DB");
     await applyMigrations(db);
@@ -162,7 +194,124 @@ describe("example Worker in workerd", () => {
     );
     expect(responses.map((response) => response?.status).sort()).toEqual([200, 409]);
   });
+
+  it.each(["fastspring", "stripe-managed-payments"] as const)(
+    "runs %s capabilities and the signed webhook inbox in workerd",
+    async (provider) => {
+      temporary = await mkdtemp(join(tmpdir(), "polybill-payment-worker-"));
+      await bundleExampleWorker(temporary);
+      const secret = "worker_fixture_secret";
+      miniflare = new Miniflare({
+        workers: [
+          {
+            config: {
+              name: "payment-worker",
+              compatibilityDate: "2026-12-01",
+              manifest: {
+                mainModule: "worker.mjs",
+                modules: {
+                  "worker.mjs": {
+                    type: "esm",
+                    contents: await readFile(join(temporary, "worker.mjs"), "utf8"),
+                  },
+                },
+              },
+              env: {
+                POLYBILL_TENANT_ID: { type: "text", value: tenantId },
+                POLYBILL_CONNECTION_ID: { type: "text", value: connectionId },
+                POLYBILL_PROVIDER: { type: "text", value: provider },
+                POLYBILL_ENVIRONMENT: { type: "text", value: "test" },
+                POLYBILL_API_KEY: {
+                  type: "text",
+                  value: provider === "fastspring" ? "fixture_password" : "sk_test_fixture",
+                },
+                POLYBILL_COMMERCIAL_TERMS_REF: { type: "text", value: "evi_worker_fixture" },
+                POLYBILL_FASTSPRING_USERNAME: { type: "text", value: "fixture_user" },
+                POLYBILL_FASTSPRING_CHECKOUT_PATH: { type: "text", value: "fixture/web-main" },
+                POLYBILL_WEBHOOK_SECRET: { type: "text", value: secret },
+                POLYBILL_DB: { type: "d1", id: "polybill-payment-worker-test" },
+                POLYBILL_WEBHOOK_QUEUE: { type: "queue", name: "polybill-webhooks" },
+              },
+              exports: {
+                VoucherRedemptionCoordinator: {
+                  type: "durable-object",
+                  storage: "sqlite",
+                },
+              },
+              triggers: [
+                {
+                  type: "queue",
+                  name: "polybill-webhooks",
+                  maxBatchSize: 1,
+                  maxBatchTimeout: 1,
+                },
+              ],
+            },
+          },
+        ],
+      });
+      const db = await miniflare.getD1Database("POLYBILL_DB");
+      await applyMigrations(db);
+      const capabilities = await miniflare.dispatchFetch("https://worker.test/capabilities");
+      expect(capabilities.status).toBe(200);
+      expect(await capabilities.json()).toMatchObject({
+        provider,
+        commercialTerms: { sellerOfRecord: "provider" },
+      });
+
+      const timestamp = Math.floor(Date.now() / 1000);
+      const body =
+        provider === "fastspring"
+          ? JSON.stringify({
+              events: [
+                {
+                  id: "evt_payment_worker",
+                  live: false,
+                  type: "order.completed",
+                  data: { order: "fs_order" },
+                },
+                { id: "evt_future_worker", live: false, type: "new.event", data: {} },
+              ],
+            })
+          : JSON.stringify({
+              id: "evt_payment_worker",
+              livemode: false,
+              type: "checkout.session.completed",
+              data: { object: { id: "cs_worker", managed_payments: { enabled: true } } },
+            });
+      const signedHeaders: Record<string, string> =
+        provider === "fastspring"
+          ? { "x-fs-signature": createHmac("sha256", secret).update(body).digest("base64") }
+          : {
+              "stripe-signature": `t=${timestamp},v1=${await hmacHex(secret, `${timestamp}.${body}`)}`,
+            };
+      const url = `https://worker.test/webhooks/polybill/${provider}/${connectionId}`;
+      const init = {
+        method: "POST",
+        headers: { ...signedHeaders, "content-type": "application/json" },
+        body,
+      };
+      expect((await miniflare.dispatchFetch(url, init)).status).toBe(202);
+      await waitForApplied(db);
+      expect((await miniflare.dispatchFetch(url, init)).status).toBe(204);
+      expect(await db.prepare("SELECT COUNT(*) AS count FROM polybill_outbox").first()).toEqual({
+        count: provider === "fastspring" ? 2 : 1,
+      });
+    },
+  );
 });
+
+async function bundleExampleWorker(directory: string): Promise<void> {
+  await build({
+    entryPoints: [new URL("../src/worker.ts", import.meta.url).pathname],
+    outfile: join(directory, "worker.mjs"),
+    bundle: true,
+    format: "esm",
+    platform: "browser",
+    target: "es2023",
+    conditions: ["workerd", "worker", "import"],
+  });
+}
 
 async function issueVoucher(db: D1DatabaseLike): Promise<string> {
   const crypto = createWebSecretCrypto({
@@ -213,6 +362,8 @@ async function applyMigrations(db: D1DatabaseLike & { exec(query: string): Promi
     "0009_inbox_scope.sql",
     "0010_migration_reports.sql",
     "0011_inbox_dispatch.sql",
+    "0012_billing_workflows.sql",
+    "0013_financial_hardening.sql",
   ]) {
     const sql = await readFile(
       new URL(`../../../packages/store-d1/migrations/${name}`, import.meta.url),

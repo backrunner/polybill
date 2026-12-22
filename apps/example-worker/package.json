@@ -15,6 +15,7 @@
     "@polybill/licensing": "workspace:^",
     "@polybill/provider-creem": "workspace:^",
     "@polybill/provider-dodo": "workspace:^",
+    "@polybill/provider-fastspring": "workspace:^",
     "@polybill/provider-lemonsqueezy": "workspace:^",
     "@polybill/provider-paddle": "workspace:^",
     "@polybill/provider-polar": "workspace:^",
@@ -27,8 +28,8 @@
   },
   "devDependencies": {
     "esbuild": "0.28.2",
-    "miniflare": "4.20260730.0",
-    "vitest": "4.1.11",
-    "wrangler": "4.125.0"
+    "miniflare": "5.20261217.1",
+    "vitest": "4.1.12",
+    "wrangler": "4.177.0"
   }
 }

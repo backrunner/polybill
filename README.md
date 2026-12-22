@@ -41,16 +41,18 @@ response as evidence that must be validated.
 All adapters are currently `experimental`; capability snapshots report whether an operation is
 `native`, `emulated`, or `unsupported`.
 
-| Provider       | Package                           | Notes                                                            |
-| -------------- | --------------------------------- | ---------------------------------------------------------------- |
-| Stripe         | `@polybill/provider-stripe`       | Checkout, payment, refund, subscription and webhook flows        |
-| Dodo Payments  | `@polybill/provider-dodo`         | Hosted checkout, MoR billing and text/image moderation           |
-| Polar          | `@polybill/provider-polar`        | Product alternatives; canonical multi-item carts are unsupported |
-| Creem          | `@polybill/provider-creem`        | Hosted checkout, native customer credits and prompt moderation   |
-| Waffo Pancake  | `@polybill/provider-waffo`        | Hosted checkout, customer portal SSO and signed webhooks         |
-| Lemon Squeezy  | `@polybill/provider-lemonsqueezy` | Existing stores and migration. Payments end 2027-03-31           |
-| Paddle Billing | `@polybill/provider-paddle`       | Billing checkout and full refunds                                |
-| x402           | `@polybill/provider-x402`         | One-time USDC settlement through `x402-paysdk`                   |
+| Provider                | Package                           | Notes                                                                    |
+| ----------------------- | --------------------------------- | ------------------------------------------------------------------------ |
+| Stripe                  | `@polybill/provider-stripe`       | Checkout, payment, refund, subscription and webhook flows                |
+| Stripe Managed Payments | `@polybill/provider-stripe`       | Dedicated MoR connection for eligible Stripe Checkout                    |
+| FastSpring              | `@polybill/provider-fastspring`   | Sessions v2, order verification, full refunds and subscription lifecycle |
+| Dodo Payments           | `@polybill/provider-dodo`         | Hosted checkout, MoR billing and text/image moderation                   |
+| Polar                   | `@polybill/provider-polar`        | Product alternatives; canonical multi-item carts are unsupported         |
+| Creem                   | `@polybill/provider-creem`        | Hosted checkout, native customer credits and prompt moderation           |
+| Waffo Pancake           | `@polybill/provider-waffo`        | Hosted checkout, customer portal SSO and signed webhooks                 |
+| Lemon Squeezy           | `@polybill/provider-lemonsqueezy` | Existing stores and migration. Payments end 2027-03-31                   |
+| Paddle Billing          | `@polybill/provider-paddle`       | Billing checkout and full refunds                                        |
+| x402                    | `@polybill/provider-x402`         | One-time USDC settlement through `x402-paysdk`                           |
 
 Direct recurring mandate portability, provider-native license ownership, and financial-card issuance
 are intentionally outside the current contract.
@@ -61,6 +63,14 @@ endpoint's `api_version` separately; existing events retain their original versi
 See the [Polar compatibility guide](./packages/provider-polar/README.md) for upgrades and drift
 checks.
 
+Use `createStripeManagedPaymentsAdapter()` with provider `stripe-managed-payments`, a Stripe
+`apiKey` and a `managedPaymentsTermsRef` identifying reviewed account eligibility. Use
+`createFastSpringAdapter()` with provider `fastspring`, scoped `environment`, `username`,
+`password`, `commercialTermsRef` and hosted `checkoutPath` such as `my-store/web-main`. Both use
+existing catalog price mappings and separate webhook destinations. FastSpring maps a price to a
+product path and verifies completed orders via `verifyFastSpringOrder`. Its checkout redirect is
+configured in the FastSpring store. See the [adapter contracts](./.agents/PROVIDERS_P1.md).
+
 ## Architecture
 
 ```mermaid
@@ -69,7 +79,7 @@ flowchart LR
   SDK --> Domain[Canonical billing domain]
   SDK --> Store[(Control-plane store)]
   SDK --> Adapter[Provider adapter]
-  Adapter --> PSP[Stripe · Dodo · Polar · Creem · Waffo · Lemon · Paddle · x402]
+  Adapter --> PSP[Stripe · Stripe Managed Payments · FastSpring · Dodo · Polar · Creem · Waffo · Lemon · Paddle · x402]
   PSP --> Webhook[Signed webhook]
   Webhook --> Inbox[Durable inbox]
   Inbox --> Consumer[Async canonicalizer]
@@ -89,7 +99,7 @@ separate. See the [store upgrade contract](./.agents/PUBLIC_API.md#compatibility
 
 ## Quick start
 
-Requirements: Node.js 20+, pnpm 12.3.4+.
+Requirements: Node.js 20+, pnpm 12.30.1+.
 
 ```bash
 git clone https://github.com/backrunner/polybill.git
