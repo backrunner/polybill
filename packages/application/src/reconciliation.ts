@@ -43,27 +43,38 @@ export class ReconciliationService {
   }
 
   async inspect(target: ReconciliationTarget): Promise<ReconciliationItemReport> {
+    return (await this.#inspectWithRetryability(target)).report;
+  }
+
+  async #inspectWithRetryability(
+    target: ReconciliationTarget,
+  ): Promise<{ readonly report: ReconciliationItemReport; readonly retryable: boolean }> {
     try {
       const differences = await this.#differences(target);
       return {
-        ...target,
-        status: differences.length === 0 ? "matched" : "different",
-        differences,
+        report: {
+          ...target,
+          status: differences.length === 0 ? "matched" : "different",
+          differences,
+        },
+        retryable: false,
       };
     } catch (error) {
+      const unsupportedError =
+        error instanceof PolybillError && error.code === "unsupported_capability";
       return {
-        ...target,
-        status:
-          error instanceof PolybillError && error.code === "unsupported_capability"
-            ? "unsupported"
-            : "failed",
-        differences: [],
-        errorCode:
-          error instanceof PolybillError
-            ? error.code
-            : error instanceof Error
-              ? error.name
-              : "unknown_error",
+        report: {
+          ...target,
+          status: unsupportedError ? "unsupported" : "failed",
+          differences: [],
+          errorCode:
+            error instanceof PolybillError
+              ? error.code
+              : error instanceof Error
+                ? error.name
+                : "unknown_error",
+        },
+        retryable: error instanceof PolybillError ? error.retryable : true,
       };
     }
   }
@@ -93,8 +104,14 @@ export class ReconciliationService {
       limit,
     });
     const reports: ReconciliationItemReport[] = [];
+    let advancedCount = 0;
+    let advancedCursor = checkpoint?.cursor;
+    let blockedByFailure = false;
     for (const [index, target] of page.items.entries()) {
-      const report = await this.inspect(target);
+      const inspected = await this.#inspectWithRetryability(target);
+      const report = inspected.report;
+      let finalReport = report;
+      let retryableFailure = inspected.retryable;
       if (input.mode === "projection_only" && report.status === "different") {
         try {
           await this.#apply(
@@ -114,9 +131,10 @@ export class ReconciliationService {
               )}`,
             ),
           );
-          reports.push({ ...report, status: "applied" });
+          finalReport = { ...report, status: "applied" };
         } catch (error) {
-          reports.push({
+          retryableFailure = error instanceof PolybillError ? error.retryable : true;
+          finalReport = {
             ...report,
             status: "failed",
             errorCode:
@@ -125,12 +143,19 @@ export class ReconciliationService {
                 : error instanceof Error
                   ? error.name
                   : "unknown_error",
-          });
+          };
         }
-      } else reports.push(report);
+      }
+      reports.push(finalReport);
+      if (finalReport.status === "failed" && retryableFailure) {
+        blockedByFailure = true;
+      } else if (!blockedByFailure) {
+        advancedCount += 1;
+        advancedCursor = `${target.entityType}:${target.entityId}`;
+      }
     }
-    const sequence = (checkpoint?.sequence ?? 0) + page.items.length;
-    const cursor = page.items.length === 0 ? undefined : page.nextCursor;
+    const sequence = (checkpoint?.sequence ?? 0) + advancedCount;
+    const cursor = page.items.length === 0 ? undefined : advancedCursor;
     await this.#runtime.options.store.saveReconciliationCheckpoint({
       ...scope,
       ...(cursor === undefined ? {} : { cursor }),
@@ -208,6 +233,20 @@ export class ReconciliationService {
     if (get === undefined) throw unsupported("refund.read");
     const remote = (await get(context, target.externalId)).value;
     assertScopedResource(remote.externalId, expected, context.connection.provider);
+    if (typeof current.paymentId === "string") {
+      const expectedPaymentId = await this.#runtime.options.store.getExternalId(
+        this.#runtime.options.tenantId,
+        this.#runtime.options.connection.id,
+        "payment",
+        current.paymentId,
+      );
+      if (expectedPaymentId !== undefined)
+        assertScopedResource(
+          remote.externalPaymentId,
+          expectedPaymentId,
+          context.connection.provider,
+        );
+    }
     return compare(current, { amount: remote.amount, status: remote.status });
   }
 

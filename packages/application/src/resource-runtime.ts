@@ -7,9 +7,11 @@ import type {
 } from "@polybill/adapter-kit";
 import {
   PolybillError,
+  checkCommercialPolicy,
   parseId,
   parseIsoDateTime,
   type Clock,
+  type CommercialPolicy,
   type ConnectionRef,
   type IdempotencyKey,
   type TenantId,
@@ -29,6 +31,7 @@ export interface ResourceRuntimeOptions {
   readonly ids: IdGenerator;
   readonly fetch: typeof globalThis.fetch;
   readonly logger: Logger;
+  readonly commercialPolicy?: CommercialPolicy;
   readonly timeoutMs?: number;
 }
 
@@ -81,6 +84,22 @@ export class ResourceRuntime {
         key,
         "Capability is unavailable in this environment",
       );
+  }
+
+  async requireCommercialPolicy(operation: string, context: ProviderContext): Promise<void> {
+    const snapshot = await this.options.adapter.getCapabilities(context);
+    const violations = checkCommercialPolicy(
+      this.options.commercialPolicy ?? {},
+      snapshot.commercialTerms,
+    );
+    if (violations.length > 0)
+      throw new PolybillError(`Commercial policy is incompatible: ${violations.join(", ")}`, {
+        code: "commercial_policy_incompatible",
+        operation,
+        provider: this.options.connection.provider,
+        connectionId: this.options.connection.id,
+        retryable: false,
+      });
   }
 
   async mutate<T>(input: {

@@ -1,5 +1,12 @@
 import { createPolybill, createWebSecretCrypto } from "../src/index.js";
-import { money, parseId, parseIdempotencyKey, parseIsoDateTime, type Price } from "@polybill/core";
+import {
+  money,
+  parseId,
+  parseIdempotencyKey,
+  parseIsoDateTime,
+  transitionPayment,
+  type Price,
+} from "@polybill/core";
 import { createMemoryLicensingStore, createMemoryStore } from "@polybill/store-memory";
 import { MemoryWebhookInbox } from "@polybill/webhooks";
 import {
@@ -228,6 +235,15 @@ describe("polybill facade", () => {
       checkout.payment.id,
       "fake_payment_settled_1",
     );
+    await store.commitResource({
+      tenantId,
+      connectionId: connection.id,
+      provider: connection.provider,
+      entityType: "payment",
+      entityId: checkout.payment.id,
+      value: transitionPayment(checkout.payment, "succeeded"),
+      occurredAt: checkout.order.createdAt,
+    });
     const refund = await client.refunds.create({
       idempotencyKey: parseIdempotencyKey("facade:refund:0001"),
       paymentId: checkout.payment.id,

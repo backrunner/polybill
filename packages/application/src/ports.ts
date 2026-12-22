@@ -101,6 +101,7 @@ export interface ResourceCommit {
   readonly entityType: string;
   readonly entityId: string;
   readonly externalId?: string;
+  readonly expectedPreviousValue?: unknown;
   readonly value: unknown;
   readonly evidence?: unknown;
   readonly occurredAt: IsoDateTime;

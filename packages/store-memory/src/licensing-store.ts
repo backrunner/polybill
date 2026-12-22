@@ -83,8 +83,12 @@ export class MemoryLicensingStore extends MemoryEntitlementStore implements Lice
       return { kind: "expired" };
     const key = `${input.tenantId}:${license.id}:${input.instance.instanceRef}`;
     const existing = this.#instances.get(key);
-    if (existing !== undefined && existing.deactivatedAt === undefined) {
-      if (existing.deviceDigest !== input.instance.deviceDigest) return { kind: "conflict" };
+    if (existing !== undefined) {
+      if (
+        existing.deactivatedAt !== undefined ||
+        existing.deviceDigest !== input.instance.deviceDigest
+      )
+        return { kind: "conflict" };
       const refreshed = { ...existing, lastValidatedAt: input.now };
       this.#instances.set(key, refreshed);
       return { kind: "replay", instance: clone(refreshed) };
@@ -130,9 +134,15 @@ export class MemoryLicensingStore extends MemoryEntitlementStore implements Lice
             vouchers: clone(existing.value.vouchers),
           }
         : { kind: "conflict" };
-    for (const voucher of vouchers)
-      if (this.#vouchers.has(`${batch.tenantId}:${voucher.digest}`))
+    const seenDigests = new Set<string>();
+    for (const voucher of vouchers) {
+      if (
+        seenDigests.has(voucher.digest) ||
+        this.#vouchers.has(`${batch.tenantId}:${voucher.digest}`)
+      )
         throw new Error("Voucher digest collision");
+      seenDigests.add(voucher.digest);
+    }
     this.#batches.set(`${batch.tenantId}:${batch.id}`, clone(batch));
     for (const voucher of vouchers)
       this.#vouchers.set(`${batch.tenantId}:${voucher.digest}`, clone(voucher));
@@ -164,7 +174,7 @@ export class MemoryLicensingStore extends MemoryEntitlementStore implements Lice
     if (replay !== undefined) {
       if (replay.payload !== payload) return { kind: "conflict" };
       const voucher = [...this.#vouchers.values()].find(
-        (item) => item.id === replay.value.voucherId,
+        (item) => item.tenantId === input.tenantId && item.id === replay.value.voucherId,
       );
       if (voucher === undefined) throw new Error("Redemption voucher is missing");
       return { kind: "replay", voucher: clone(voucher), redemption: clone(replay.value) };

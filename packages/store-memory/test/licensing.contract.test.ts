@@ -311,4 +311,70 @@ describe("memory licensing store contract", () => {
     const tampered = `${encrypted.slice(0, -1)}${encrypted.endsWith("0") ? "1" : "0"}`;
     await expect(crypto.decrypt(tampered, "tenant-a:license-a")).rejects.toThrow();
   });
+
+  it("hardens crypto keyId/IV validation, voucher pre-redemption validation, and malformed license secrets", async () => {
+    const { crypto, vouchers, licenses } = setup();
+    await expect(
+      crypto.decrypt(`v1.constructor.${"00".repeat(12)}.${"00".repeat(16)}`, "aad"),
+    ).rejects.toThrow();
+    await expect(
+      crypto.decrypt(`v1.current.${"00".repeat(4)}.${"00".repeat(16)}`, "aad"),
+    ).rejects.toThrow();
+    await expect(
+      crypto.decrypt(`v1.current.${"00".repeat(12)}.${"00".repeat(8)}`, "aad"),
+    ).rejects.toThrow();
+
+    await expect(
+      vouchers.createBatch({
+        tenantId,
+        issuanceKey: "bad-expiry-batch",
+        prefix: "GIFT",
+        quantity: 1,
+        maxUses: 1,
+        expiresAt: "not-a-date" as never,
+        benefit: { kind: "credit", initialValue: money("500", "USD") },
+      }),
+    ).rejects.toThrow();
+    const batch = await vouchers.createBatch({
+      tenantId,
+      issuanceKey: "good-credit-batch",
+      prefix: "CRED",
+      quantity: 1,
+      maxUses: 1,
+      benefit: { kind: "credit", initialValue: money("500", "USD") },
+    });
+    const code = batch.codes[0];
+    if (code === undefined) throw new Error("Expected voucher code");
+    // Invalid beneficiaryRef must fail BEFORE consuming the single-use voucher.
+    await expect(
+      vouchers.redeem({
+        tenantId,
+        code,
+        idempotencyKey: "bad-ben-1",
+        beneficiaryRef: "   ",
+        value: money("500", "USD"),
+      }),
+    ).rejects.toThrow();
+    await expect(
+      vouchers.redeem({
+        tenantId,
+        code,
+        idempotencyKey: "good-ben-1",
+        beneficiaryRef: "user-1",
+        value: money("500", "USD"),
+      }),
+    ).resolves.toMatchObject({ beneficiaryRef: "user-1" });
+
+    await expect(
+      licenses.validate({ tenantId, key: "!!!not-a-valid-key!!!" }),
+    ).resolves.toBeUndefined();
+    await expect(
+      licenses.activate({
+        tenantId,
+        key: "!!!not-a-valid-key!!!",
+        instanceRef: "inst-1",
+        deviceFingerprint: "dev-1",
+      }),
+    ).rejects.toMatchObject({ code: "invalid_request" });
+  });
 });

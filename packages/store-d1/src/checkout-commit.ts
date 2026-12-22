@@ -24,11 +24,12 @@ export async function commitCheckoutToD1(
         : discountedStatements(db, commit),
       "checkout.commit",
     );
-    if (
-      commit.discountReservationId !== undefined &&
-      results.some((result) => changes(result) !== 1)
-    )
-      throw new Error("Discounted checkout commit was not atomic");
+    if (results.some((result) => changes(result) !== 1))
+      throw new Error(
+        commit.discountReservationId !== undefined
+          ? "Discounted checkout commit was not atomic"
+          : "Checkout commit conflicted with existing canonical data",
+      );
   } catch (error) {
     if ((await checkoutCommitState(db, commit)) === "same") return;
     throw error;
@@ -39,7 +40,7 @@ function standardStatements(db: D1DatabaseLike, commit: CheckoutCommit) {
   return [
     db
       .prepare(
-        "INSERT INTO polybill_mappings (tenant_id, connection_id, entity_type, entity_id, external_id, mapping_version, source) VALUES (?, ?, 'checkout', ?, ?, 1, 'created') ON CONFLICT(tenant_id, connection_id, entity_type, entity_id) DO NOTHING",
+        "INSERT INTO polybill_mappings (tenant_id, connection_id, entity_type, entity_id, external_id, mapping_version, source) VALUES (?, ?, 'checkout', ?, ?, 1, 'created')",
       )
       .bind(commit.tenantId, commit.connectionId, commit.checkout.id, commit.externalCheckoutId),
     snapshotStatement(db, commit, "checkout", commit.checkout.id, commit.checkout),
@@ -108,7 +109,7 @@ function discountedStatements(db: D1DatabaseLike, commit: CheckoutCommit) {
 function paymentMappingStatement(db: D1DatabaseLike, commit: CheckoutCommit) {
   return db
     .prepare(
-      "INSERT INTO polybill_mappings (tenant_id, connection_id, entity_type, entity_id, external_id, mapping_version, source) VALUES (?, ?, 'payment', ?, ?, 1, 'created') ON CONFLICT(tenant_id, connection_id, entity_type, entity_id) DO NOTHING",
+      "INSERT INTO polybill_mappings (tenant_id, connection_id, entity_type, entity_id, external_id, mapping_version, source) VALUES (?, ?, 'payment', ?, ?, 1, 'created')",
     )
     .bind(commit.tenantId, commit.connectionId, commit.payment.id, commit.externalPaymentId);
 }
@@ -144,7 +145,7 @@ function snapshotStatement(
 ) {
   return db
     .prepare(
-      "INSERT INTO polybill_snapshots (tenant_id, aggregate_type, aggregate_id, version, observed_at, snapshot) VALUES (?, ?, ?, 1, ?, ?) ON CONFLICT(tenant_id, aggregate_type, aggregate_id) DO NOTHING",
+      "INSERT INTO polybill_snapshots (tenant_id, aggregate_type, aggregate_id, version, observed_at, snapshot) VALUES (?, ?, ?, 1, ?, ?)",
     )
     .bind(commit.tenantId, type, id, commit.occurredAt, JSON.stringify(value));
 }
@@ -174,11 +175,19 @@ function guardedSnapshot(
 }
 
 function auditStatement(db: D1DatabaseLike, commit: CheckoutCommit) {
+  const evidence = auditEvidence(commit);
   return db
     .prepare(
-      "INSERT INTO polybill_audit (tenant_id, operation, evidence, occurred_at) VALUES (?, 'checkout.commit', ?, ?)",
+      "INSERT INTO polybill_audit (tenant_id, operation, evidence, occurred_at) SELECT ?, 'checkout.commit', ?, ? WHERE NOT EXISTS (SELECT 1 FROM polybill_audit WHERE tenant_id = ? AND operation = 'checkout.commit' AND evidence = ? AND occurred_at = ?)",
     )
-    .bind(commit.tenantId, auditEvidence(commit), commit.occurredAt);
+    .bind(
+      commit.tenantId,
+      evidence,
+      commit.occurredAt,
+      commit.tenantId,
+      evidence,
+      commit.occurredAt,
+    );
 }
 
 function auditEvidence(commit: CheckoutCommit): string {

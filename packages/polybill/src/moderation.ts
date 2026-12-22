@@ -3,11 +3,13 @@ import {
   invalid,
   moderationDecision,
   type CredentialResolver,
+  type CryptoPort,
   type ModerationInput,
   type ModerationProvider,
   type ModerationResult,
   type ResolvedCredentials,
 } from "@polybill/adapter-kit";
+import type { IdGenerator } from "@polybill/application";
 import {
   parseId,
   parseIsoDateTime,
@@ -29,6 +31,8 @@ export interface ModerationOptions {
   readonly connection: ConnectionRef;
   readonly credentials: ResolvedCredentials | CredentialResolver;
   readonly provider: ModerationProvider;
+  readonly crypto?: CryptoPort;
+  readonly ids?: IdGenerator;
   readonly fetch?: typeof globalThis.fetch;
   readonly clock?: Clock;
   readonly timeoutMs?: number;
@@ -49,8 +53,8 @@ export function createModeration(options: ModerationOptions): ModerationClient {
   const timeoutMs = options.timeoutMs ?? 5000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647)
     throw new RangeError("Invalid moderation timeout");
-  const crypto = createWebCryptoPort();
-  const ids = new SecureIdGenerator(crypto);
+  const crypto = options.crypto ?? createWebCryptoPort();
+  const ids = options.ids ?? new SecureIdGenerator(crypto);
   const clock = options.clock ?? systemClock;
   const fetch = options.fetch ?? globalThis.fetch;
   return {
@@ -76,7 +80,9 @@ export function createModeration(options: ModerationOptions): ModerationClient {
       const decision = moderationDecision(result.decision, connection.provider);
       if (
         result.resultId !== undefined &&
-        (typeof result.resultId !== "string" || result.resultId.length === 0)
+        (typeof result.resultId !== "string" ||
+          result.resultId.length === 0 ||
+          result.resultId.length > 64)
       )
         throw invalid(connection.provider, "moderation.screen.decode");
       if (

@@ -41,7 +41,9 @@ export class MemoryBillingStore implements BillingStore {
             id.startsWith(prefix) && value.dueAt !== undefined && value.dueAt <= before,
         )
         .map(([, value]) => value)
-        .sort((a, b) => (a.dueAt ?? "").localeCompare(b.dueAt ?? "") || a.id.localeCompare(b.id))
+        .sort(
+          (a, b) => compareCodeUnits(a.dueAt ?? "", b.dueAt ?? "") || compareCodeUnits(a.id, b.id),
+        )
         .slice(0, limit),
     );
   }
@@ -69,4 +71,8 @@ export class MemoryBillingStore implements BillingStore {
 
 function key(scope: BillingScope, ...parts: readonly string[]) {
   return JSON.stringify([scope.tenantId, scope.connectionId, scope.environment, ...parts]);
+}
+
+function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
 }

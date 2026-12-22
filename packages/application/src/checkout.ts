@@ -85,8 +85,11 @@ export class CheckoutService {
   readonly #adHoc: AdHocCheckoutService;
 
   constructor(options: CheckoutServiceOptions) {
-    if (options.connection.tenantId !== options.tenantId) {
-      throw new PolybillError("Connection does not belong to the requested tenant", {
+    if (
+      options.connection.tenantId !== options.tenantId ||
+      options.adapter.descriptor.name !== options.connection.provider
+    ) {
+      throw new PolybillError("Connection does not match the requested tenant and provider", {
         code: "invalid_request",
         operation: "checkout.initialize",
         retryable: false,
@@ -100,9 +103,8 @@ export class CheckoutService {
     assertCheckoutItems(command.items);
     validatedRedirectUrl(command.successUrl);
     validatedRedirectUrl(command.cancelUrl);
-    const attempt = trackMutation(await this.#context(command.idempotencyKey));
-    const context = attempt.context;
-    const capabilities = await this.#options.adapter.getCapabilities(context);
+    const baseContext = await this.#context(command.idempotencyKey);
+    const capabilities = await this.#options.adapter.getCapabilities(baseContext);
     this.#assertAvailable(capabilities, command.items.length, command.discountId !== undefined);
 
     const scope = {
@@ -135,6 +137,16 @@ export class CheckoutService {
 
     let discountReservationId: DiscountRedemptionId | undefined;
     let remoteObserved = false;
+    let markerAttempted = false;
+    const attempt = trackMutation(
+      baseContext,
+      claim.kind === "claimed"
+        ? async () => {
+            markerAttempted = true;
+            await this.#options.store.markUnknown(scope, claim.leaseToken);
+          }
+        : undefined,
+    );
     try {
       const checkoutPort = this.#options.adapter.checkout;
       if (checkoutPort === undefined) throw unsupported(this.#options.connection);
@@ -150,7 +162,7 @@ export class CheckoutService {
         }
         const prepared = parseStoredPreparedCheckout(claim.recoveryContext);
         const recovered = await checkoutPort.recoverByIdempotencyKey(
-          context,
+          baseContext,
           command.idempotencyKey,
           prepared.providerCommand,
           prepared.attemptedAt,
@@ -173,13 +185,18 @@ export class CheckoutService {
           recovered,
         );
       }
-      const prepared = await this.#prepare(command, payloadHash);
+      const prepared = await this.#prepare(
+        command,
+        payloadHash,
+        capabilities.commercialTerms.evidenceRef,
+      );
       discountReservationId = prepared.discountReservationId;
       await this.#options.store.saveRecoveryContext(scope, claim.leaseToken, prepared);
-      const remote = await checkoutPort.create(context, prepared.providerCommand);
+      const remote = await checkoutPort.create(attempt.context, prepared.providerCommand);
       remoteObserved = true;
       return await commitRemoteCheckout(this.#options, scope, claim.leaseToken, prepared, remote);
     } catch (error) {
+      if (markerAttempted) throw error;
       if (
         (error instanceof PolybillError &&
           (error.code === "outcome_unknown" || error.code === "provider_unavailable")) ||
@@ -208,7 +225,11 @@ export class CheckoutService {
     return this.#adHoc.create(command);
   }
 
-  async #prepare(command: CreateCheckoutCommand, payloadHash: string): Promise<PreparedCheckout> {
+  async #prepare(
+    command: CreateCheckoutCommand,
+    payloadHash: string,
+    commercialTermsRef: EvidenceId,
+  ): Promise<PreparedCheckout> {
     assertCheckoutItems(command.items);
     const lines: ProviderCheckoutCommand["lines"][number][] = [];
     let total: Money | undefined;
@@ -240,6 +261,11 @@ export class CheckoutService {
     }
     if (total === undefined) throw invalidCheckout("Checkout must include at least one line item");
     const grossTotal = total;
+    const customerMapping = await this.#customerMapping(command.customerId);
+    const orderId = parseId<"OrderId">(this.#options.ids.next("ord"), "ord");
+    const checkoutId = parseId<"CheckoutId">(this.#options.ids.next("chk"), "chk");
+    const paymentId = parseId<"PaymentId">(this.#options.ids.next("pay"), "pay");
+    const evidenceId = parseId<"EvidenceId">(this.#options.ids.next("evi"), "evi");
     const discount =
       command.discountId === undefined
         ? undefined
@@ -250,22 +276,19 @@ export class CheckoutService {
             payloadHash,
           );
     total = discount?.net ?? grossTotal;
-    const orderId = parseId<"OrderId">(this.#options.ids.next("ord"), "ord");
-    const checkoutId = parseId<"CheckoutId">(this.#options.ids.next("chk"), "chk");
-    const paymentId = parseId<"PaymentId">(this.#options.ids.next("pay"), "pay");
     return {
       orderId,
       attemptedAt: this.#options.clock.now(),
       checkoutId,
       paymentId,
-      commercialTermsRef: parseId<"EvidenceId">(this.#options.ids.next("evi"), "evi"),
-      evidenceId: parseId<"EvidenceId">(this.#options.ids.next("evi"), "evi"),
+      commercialTermsRef,
+      evidenceId,
       lines,
       ...(discount === undefined ? {} : { discountReservationId: discount.reservationId }),
       providerCommand: {
         orderId,
         ...(command.customerId === undefined ? {} : { customerId: command.customerId }),
-        ...(await this.#customerMapping(command.customerId)),
+        ...customerMapping,
         ...(command.customerEmail === undefined ? {} : { customerEmail: command.customerEmail }),
         lines,
         grossTotal,
@@ -312,7 +335,10 @@ export class CheckoutService {
     }
     if (itemCount > 1) {
       const multi = snapshot.capabilities["checkout.multi_item"];
-      if (multi?.support !== "native" && multi?.support !== "emulated") {
+      if (
+        (multi?.support !== "native" && multi?.support !== "emulated") ||
+        !multi.environments.includes(this.#options.connection.environment)
+      ) {
         throw unsupported(
           this.#options.connection,
           "Provider does not support multi-item checkout",

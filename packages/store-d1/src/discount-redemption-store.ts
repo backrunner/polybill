@@ -15,6 +15,7 @@ import type { D1DatabaseLike, D1Result } from "./d1.js";
 interface RedemptionRow {
   readonly tenant_id: string;
   readonly connection_id: string;
+  readonly environment: string;
   readonly redemption_id: string;
   readonly discount_id: string;
   readonly idempotency_key: string;
@@ -38,25 +39,17 @@ export class D1DiscountRedemptionStore implements DiscountRedemptionStore {
   async reserveDiscount(
     input: Parameters<DiscountRedemptionStore["reserveDiscount"]>[0],
   ): Promise<ReserveDiscountResult> {
+    const environment = await this.#environmentFor(input);
     const existing = await this.#byKey(input.tenantId, input.connectionId, input.idempotencyKey);
     if (existing !== null) {
-      if (existing.payload_hash !== input.payloadHash) return { kind: "conflict" };
+      if (existing.payload_hash !== input.payloadHash || existing.environment !== environment)
+        return { kind: "conflict" };
       if (existing.status !== "released")
         return { kind: "replay", reservation: decodeReservation(existing) };
-      const activated = await this.#reactivate(input, existing.redemption_id);
-      if (changed(activated)) {
-        const reservation = await this.#byKey(
-          input.tenantId,
-          input.connectionId,
-          input.idempotencyKey,
-        );
-        if (reservation === null) throw new Error("D1 discount reservation disappeared");
-        return { kind: "reserved", reservation: decodeReservation(reservation) };
-      }
-      return this.#unavailable(input);
+      return this.#reactivateOrReplay(input, environment, existing.redemption_id);
     }
 
-    const inserted = await this.#insert(input);
+    const inserted = await this.#insert(input, environment);
     if (changed(inserted)) {
       const reservation = await this.#byKey(
         input.tenantId,
@@ -67,10 +60,13 @@ export class D1DiscountRedemptionStore implements DiscountRedemptionStore {
       return { kind: "reserved", reservation: decodeReservation(reservation) };
     }
     const raced = await this.#byKey(input.tenantId, input.connectionId, input.idempotencyKey);
-    if (raced !== null)
-      return raced.payload_hash === input.payloadHash
-        ? { kind: "replay", reservation: decodeReservation(raced) }
-        : { kind: "conflict" };
+    if (raced !== null) {
+      if (raced.payload_hash !== input.payloadHash || raced.environment !== environment)
+        return { kind: "conflict" };
+      if (raced.status === "released")
+        return this.#reactivateOrReplay(input, environment, raced.redemption_id);
+      return { kind: "replay", reservation: decodeReservation(raced) };
+    }
     return this.#unavailable(input);
   }
 
@@ -86,13 +82,54 @@ export class D1DiscountRedemptionStore implements DiscountRedemptionStore {
       .run();
   }
 
-  #insert(input: Parameters<DiscountRedemptionStore["reserveDiscount"]>[0]) {
+  async #reactivateOrReplay(
+    input: Parameters<DiscountRedemptionStore["reserveDiscount"]>[0],
+    environment: "test" | "live",
+    redemptionId: string,
+  ): Promise<ReserveDiscountResult> {
+    const activated = await this.#reactivate(input, environment, redemptionId);
+    if (changed(activated)) {
+      const reservation = await this.#byKey(
+        input.tenantId,
+        input.connectionId,
+        input.idempotencyKey,
+      );
+      if (reservation === null) throw new Error("D1 discount reservation disappeared");
+      return { kind: "reserved", reservation: decodeReservation(reservation) };
+    }
+    const raced = await this.#byKey(input.tenantId, input.connectionId, input.idempotencyKey);
+    if (raced !== null) {
+      if (raced.payload_hash !== input.payloadHash || raced.environment !== environment)
+        return { kind: "conflict" };
+      if (raced.status !== "released")
+        return { kind: "replay", reservation: decodeReservation(raced) };
+    }
+    return this.#unavailable(input);
+  }
+
+  async #environmentFor(
+    input: Parameters<DiscountRedemptionStore["reserveDiscount"]>[0],
+  ): Promise<"test" | "live"> {
+    if (input.environment !== undefined) return input.environment;
+    const row = await this.#db
+      .prepare(
+        "SELECT environment FROM polybill_connections WHERE tenant_id = ? AND connection_id = ?",
+      )
+      .bind(input.tenantId, input.connectionId)
+      .first<{ environment: string }>();
+    return row?.environment === "live" ? "live" : "test";
+  }
+
+  #insert(
+    input: Parameters<DiscountRedemptionStore["reserveDiscount"]>[0],
+    environment: "test" | "live",
+  ) {
     const activeCount = countSql();
     const customerCount = customerCountSql();
     return this.#db
       .prepare(
-        `INSERT INTO polybill_discount_redemptions (tenant_id, connection_id, redemption_id, discount_id, idempotency_key, payload_hash, customer_ref, status, redemption_count_before, customer_redemption_count_before, reserved_at)
-         SELECT ?, ?, ?, ?, ?, ?, ?, 'reserved', (${activeCount}), (${customerCount}), ?
+        `INSERT INTO polybill_discount_redemptions (tenant_id, connection_id, environment, redemption_id, discount_id, idempotency_key, payload_hash, customer_ref, status, redemption_count_before, customer_redemption_count_before, reserved_at)
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'reserved', (${activeCount}), (${customerCount}), ?
          WHERE EXISTS (SELECT 1 FROM polybill_discounts WHERE tenant_id = ? AND discount_id = ? AND status = 'active')
            AND (? IS NULL OR (${activeCount}) < ?)
            AND (? IS NULL OR (? IS NOT NULL AND (${customerCount}) < ?))
@@ -101,14 +138,17 @@ export class D1DiscountRedemptionStore implements DiscountRedemptionStore {
       .bind(
         input.tenantId,
         input.connectionId,
+        environment,
         input.reservationId,
         input.discountId,
         input.idempotencyKey,
         input.payloadHash,
         input.customerRef ?? null,
         input.tenantId,
+        environment,
         input.discountId,
         input.tenantId,
+        environment,
         input.discountId,
         input.customerRef ?? null,
         input.reservedAt,
@@ -116,11 +156,13 @@ export class D1DiscountRedemptionStore implements DiscountRedemptionStore {
         input.discountId,
         input.maxRedemptions ?? null,
         input.tenantId,
+        environment,
         input.discountId,
         input.maxRedemptions ?? null,
         input.maxRedemptionsPerCustomer ?? null,
         input.customerRef ?? null,
         input.tenantId,
+        environment,
         input.discountId,
         input.customerRef ?? null,
         input.maxRedemptionsPerCustomer ?? null,
@@ -130,6 +172,7 @@ export class D1DiscountRedemptionStore implements DiscountRedemptionStore {
 
   #reactivate(
     input: Parameters<DiscountRedemptionStore["reserveDiscount"]>[0],
+    environment: "test" | "live",
     redemptionId: string,
   ) {
     const activeCount = countSql();
@@ -137,17 +180,20 @@ export class D1DiscountRedemptionStore implements DiscountRedemptionStore {
     return this.#db
       .prepare(
         `UPDATE polybill_discount_redemptions
-         SET status = 'reserved', customer_ref = ?, redemption_count_before = (${activeCount}), customer_redemption_count_before = (${customerCount}), reserved_at = ?, finalized_at = NULL, order_id = NULL
+         SET status = 'reserved', environment = ?, customer_ref = ?, redemption_count_before = (${activeCount}), customer_redemption_count_before = (${customerCount}), reserved_at = ?, finalized_at = NULL, order_id = NULL
          WHERE tenant_id = ? AND redemption_id = ? AND status = 'released' AND payload_hash = ?
            AND EXISTS (SELECT 1 FROM polybill_discounts WHERE tenant_id = ? AND discount_id = ? AND status = 'active')
            AND (? IS NULL OR (${activeCount}) < ?)
            AND (? IS NULL OR (? IS NOT NULL AND (${customerCount}) < ?))`,
       )
       .bind(
+        environment,
         input.customerRef ?? null,
         input.tenantId,
+        environment,
         input.discountId,
         input.tenantId,
+        environment,
         input.discountId,
         input.customerRef ?? null,
         input.reservedAt,
@@ -158,11 +204,13 @@ export class D1DiscountRedemptionStore implements DiscountRedemptionStore {
         input.discountId,
         input.maxRedemptions ?? null,
         input.tenantId,
+        environment,
         input.discountId,
         input.maxRedemptions ?? null,
         input.maxRedemptionsPerCustomer ?? null,
         input.customerRef ?? null,
         input.tenantId,
+        environment,
         input.discountId,
         input.customerRef ?? null,
         input.maxRedemptionsPerCustomer ?? null,
@@ -187,7 +235,7 @@ export class D1DiscountRedemptionStore implements DiscountRedemptionStore {
   #byKey(tenantId: TenantId, connectionId: string, idempotencyKey: string) {
     return this.#db
       .prepare(
-        "SELECT tenant_id, connection_id, redemption_id, discount_id, idempotency_key, payload_hash, customer_ref, status, redemption_count_before, customer_redemption_count_before, reserved_at, finalized_at, order_id FROM polybill_discount_redemptions WHERE tenant_id = ? AND connection_id = ? AND idempotency_key = ?",
+        "SELECT tenant_id, connection_id, environment, redemption_id, discount_id, idempotency_key, payload_hash, customer_ref, status, redemption_count_before, customer_redemption_count_before, reserved_at, finalized_at, order_id FROM polybill_discount_redemptions WHERE tenant_id = ? AND connection_id = ? AND idempotency_key = ?",
       )
       .bind(tenantId, connectionId, idempotencyKey)
       .first<RedemptionRow>();
@@ -195,11 +243,11 @@ export class D1DiscountRedemptionStore implements DiscountRedemptionStore {
 }
 
 function countSql(): string {
-  return "SELECT COUNT(*) FROM polybill_discount_redemptions WHERE tenant_id = ? AND discount_id = ? AND status IN ('reserved', 'finalized')";
+  return "SELECT COUNT(*) FROM polybill_discount_redemptions WHERE tenant_id = ? AND environment = ? AND discount_id = ? AND status IN ('reserved', 'finalized')";
 }
 
 function customerCountSql(): string {
-  return "SELECT COUNT(*) FROM polybill_discount_redemptions WHERE tenant_id = ? AND discount_id = ? AND customer_ref = ? AND status IN ('reserved', 'finalized')";
+  return "SELECT COUNT(*) FROM polybill_discount_redemptions WHERE tenant_id = ? AND environment = ? AND discount_id = ? AND customer_ref = ? AND status IN ('reserved', 'finalized')";
 }
 
 function decodeReservation(row: RedemptionRow): DiscountReservation {

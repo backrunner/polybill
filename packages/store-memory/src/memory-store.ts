@@ -38,7 +38,10 @@ export class MemoryStore extends MemoryDiscountStore implements ApplicationStore
   readonly #mappingRecords = new Map<string, ReconciliationTarget>();
   readonly #reconciliationCheckpoints = new Map<string, { cursor?: string; sequence: number }>();
   readonly #resources = new Map<string, unknown>();
-  readonly #discountReservations = new Map<string, DiscountReservation>();
+  readonly #discountReservations = new Map<
+    string,
+    DiscountReservation & { readonly environment: "test" | "live" }
+  >();
   readonly #commits: CheckoutCommit[] = [];
   #leaseSequence = 0;
 
@@ -110,7 +113,7 @@ export class MemoryStore extends MemoryDiscountStore implements ApplicationStore
   }
 
   async complete(scope: IdempotencyScope, leaseToken: string, result: unknown): Promise<void> {
-    const record = this.#owned(scope, leaseToken);
+    const record = this.#owned(scope, leaseToken, ["claimed", "unknown"]);
     record.state = "complete";
     record.result = globalThis.structuredClone(result);
   }
@@ -120,26 +123,26 @@ export class MemoryStore extends MemoryDiscountStore implements ApplicationStore
     leaseToken: string,
     recoveryContext: unknown,
   ): Promise<void> {
-    const record = this.#owned(scope, leaseToken);
+    const record = this.#owned(scope, leaseToken, ["claimed"]);
     record.recoveryContext = globalThis.structuredClone(recoveryContext);
   }
 
   async markUnknown(scope: IdempotencyScope, leaseToken: string, evidence?: string): Promise<void> {
-    const record = this.#owned(scope, leaseToken);
+    const record = this.#owned(scope, leaseToken, ["claimed"]);
     record.state = "unknown";
     if (evidence !== undefined) record.evidence = evidence;
   }
 
   async release(scope: IdempotencyScope, leaseToken: string): Promise<void> {
-    this.#owned(scope, leaseToken);
+    this.#owned(scope, leaseToken, ["claimed"]);
     this.#idempotency.delete(scopeKey(scope));
   }
 
   async getPrice(tenantId: TenantId, priceId: string): Promise<Price | undefined> {
+    const snapshot = await this.getResource<Price>(tenantId, "price", priceId);
+    if (snapshot !== undefined) return snapshot;
     const seeded = this.#prices.get(`${tenantId}:${priceId}`);
-    return seeded === undefined
-      ? this.getResource<Price>(tenantId, "price", priceId)
-      : globalThis.structuredClone(seeded);
+    return seeded === undefined ? undefined : globalThis.structuredClone(seeded);
   }
 
   async getExternalId(
@@ -232,6 +235,18 @@ export class MemoryStore extends MemoryDiscountStore implements ApplicationStore
   }
 
   async commitResources(commits: readonly ResourceCommit[]): Promise<void> {
+    for (const commit of commits) {
+      if (commit.expectedPreviousValue === undefined) continue;
+      const key = `${commit.tenantId}:${commit.entityType}:${commit.entityId}`;
+      const current = this.#resources.get(key);
+      if (JSON.stringify(current) !== JSON.stringify(commit.expectedPreviousValue))
+        throw new PolybillError("Canonical resource changed before commit", {
+          code: "conflict",
+          operation: "resource.commit",
+          provider: commit.provider,
+          retryable: true,
+        });
+    }
     for (const commit of commits) await this.commitResource(commit);
   }
 
@@ -245,7 +260,7 @@ export class MemoryStore extends MemoryDiscountStore implements ApplicationStore
     const values = [...this.#mappingRecords.entries()]
       .filter(([key]) => key.startsWith(prefix))
       .map(([, value]) => value)
-      .sort((left, right) => cursor(left).localeCompare(cursor(right)))
+      .sort((left, right) => compareCodeUnits(cursor(left), cursor(right)))
       .filter((value) => input.after === undefined || cursor(value) > input.after)
       .slice(0, input.limit);
     const last = values.at(-1);
@@ -366,16 +381,25 @@ export class MemoryStore extends MemoryDiscountStore implements ApplicationStore
   async reserveDiscount(
     input: Parameters<ApplicationStore["reserveDiscount"]>[0],
   ): Promise<ReserveDiscountResult> {
-    const idempotencyKey = `${input.tenantId}:${input.connectionId}:${input.idempotencyKey}`;
+    const bound = this.#connections.get(JSON.stringify([input.tenantId, input.connectionId]));
+    const environment = input.environment ?? bound?.environment ?? "test";
+    const idempotencyKey = JSON.stringify([
+      input.tenantId,
+      input.connectionId,
+      input.idempotencyKey,
+    ]);
     const existing = [...this.#discountReservations.values()].find(
       (reservation) =>
-        `${reservation.tenantId}:${reservation.connectionId}:${reservation.idempotencyKey}` ===
-        idempotencyKey,
+        JSON.stringify([
+          reservation.tenantId,
+          reservation.connectionId,
+          reservation.idempotencyKey,
+        ]) === idempotencyKey,
     );
     if (existing !== undefined && existing.payloadHash !== input.payloadHash)
       return { kind: "conflict" };
     if (existing !== undefined && existing.status !== "released")
-      return { kind: "replay", reservation: globalThis.structuredClone(existing) };
+      return { kind: "replay", reservation: stripReservationEnvironment(existing) };
     const discount = await this.getDiscount(input.tenantId, input.discountId);
     if (discount === undefined) return { kind: "not_found" };
     if (discount.status !== "active") return { kind: "inactive" };
@@ -383,6 +407,7 @@ export class MemoryStore extends MemoryDiscountStore implements ApplicationStore
     const active = [...this.#discountReservations.values()].filter(
       (reservation) =>
         reservation.tenantId === input.tenantId &&
+        reservation.environment === environment &&
         reservation.discountId === input.discountId &&
         reservation.status !== "released",
     );
@@ -394,25 +419,27 @@ export class MemoryStore extends MemoryDiscountStore implements ApplicationStore
     if (
       (input.maxRedemptions !== undefined && redemptionCountBefore >= input.maxRedemptions) ||
       (input.maxRedemptionsPerCustomer !== undefined &&
-        customerRedemptionCountBefore >= input.maxRedemptionsPerCustomer)
+        (input.customerRef === undefined ||
+          customerRedemptionCountBefore >= input.maxRedemptionsPerCustomer))
     )
       return { kind: "limit_reached" };
 
-    const reservation: DiscountReservation = {
+    const stored = {
       id: existing?.id ?? input.reservationId,
       tenantId: input.tenantId,
       connectionId: input.connectionId,
+      environment,
       discountId: input.discountId,
       idempotencyKey: input.idempotencyKey,
       payloadHash: input.payloadHash,
       ...(input.customerRef === undefined ? {} : { customerRef: input.customerRef }),
-      status: "reserved",
+      status: "reserved" as const,
       redemptionCountBefore,
       customerRedemptionCountBefore,
       reservedAt: input.reservedAt,
     };
-    this.#discountReservations.set(`${input.tenantId}:${reservation.id}`, reservation);
-    return { kind: "reserved", reservation: globalThis.structuredClone(reservation) };
+    this.#discountReservations.set(`${input.tenantId}:${stored.id}`, stored);
+    return { kind: "reserved", reservation: stripReservationEnvironment(stored) };
   }
 
   async releaseDiscountReservation(
@@ -430,9 +457,17 @@ export class MemoryStore extends MemoryDiscountStore implements ApplicationStore
     return value === undefined ? undefined : globalThis.structuredClone(value);
   }
 
-  #owned(scope: IdempotencyScope, leaseToken: string): IdempotencyRecord {
+  #owned(
+    scope: IdempotencyScope,
+    leaseToken: string,
+    allowedStates: readonly IdempotencyRecord["state"][],
+  ): IdempotencyRecord {
     const record = this.#idempotency.get(scopeKey(scope));
-    if (record === undefined || record.leaseToken !== leaseToken)
+    if (
+      record === undefined ||
+      record.leaseToken !== leaseToken ||
+      !allowedStates.includes(record.state)
+    )
       throw new Error("Idempotency lease lost");
     return record;
   }
@@ -443,17 +478,30 @@ export function createMemoryStore(): MemoryStore {
 }
 
 function scopeKey(scope: IdempotencyScope): string {
-  return `${scope.tenantId}:${scope.connectionId}:${scope.operation}:${scope.key}`;
+  return JSON.stringify([scope.tenantId, scope.connectionId, scope.operation, scope.key]);
 }
 
 function cursor(target: ReconciliationTarget): string {
   return `${target.entityType}:${target.entityId}`;
 }
 
+function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function stripReservationEnvironment(
+  value: DiscountReservation & { readonly environment: "test" | "live" },
+): DiscountReservation {
+  const { environment: _env, ...rest } = value;
+  void _env;
+  return globalThis.structuredClone(rest);
+}
+
 function sameCheckoutCommit(left: CheckoutCommit, right: CheckoutCommit): boolean {
   return (
     left.connectionId === right.connectionId &&
     left.externalCheckoutId === right.externalCheckoutId &&
+    left.externalPaymentId === right.externalPaymentId &&
     left.discountReservationId === right.discountReservationId &&
     JSON.stringify(left.checkout) === JSON.stringify(right.checkout) &&
     JSON.stringify(left.order) === JSON.stringify(right.order) &&

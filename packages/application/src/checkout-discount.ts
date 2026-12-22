@@ -65,6 +65,7 @@ export async function prepareCheckoutDiscount(
   const reserved = await options.store.reserveDiscount({
     tenantId: options.tenantId,
     connectionId: options.connection.id,
+    environment: options.connection.environment,
     reservationId: parseId<"DiscountRedemptionId">(options.ids.next("dred"), "dred"),
     discountId: discount.id,
     idempotencyKey: command.idempotencyKey,

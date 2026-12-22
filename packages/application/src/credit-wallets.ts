@@ -80,7 +80,16 @@ export class CreditWalletService {
     const wallet = walletKey(input);
     const context = await this.runtime.context();
     const port = await this.#port(context, "credit_wallet.read");
-    return port.getBalance(context, await this.#account(context, port, wallet));
+    const raw = await port.getBalance(context, await this.#account(context, port, wallet));
+    try {
+      return parseCreditAmount(raw, true);
+    } catch {
+      throw this.#error(
+        "provider_response_invalid",
+        "credit_wallet.read",
+        "Invalid wallet balance",
+      );
+    }
   }
 
   grant(input: CreditWalletAdjustment): Promise<CreditWalletTransaction> {
@@ -118,7 +127,9 @@ export class CreditWalletService {
         original,
         "reversal",
         { ...remote, reference: original.reference },
+        original.amount,
         transactionId,
+        externalId,
       );
     };
     return this.runtime.mutate({
@@ -156,7 +167,9 @@ export class CreditWalletService {
       const remote = recover
         ? await port.recoverAdjustment(context, account, adjustment)
         : await port.adjust(context, account, adjustment);
-      return remote === undefined ? undefined : this.#save(context, wallet, kind, remote);
+      return remote === undefined
+        ? undefined
+        : this.#save(context, wallet, kind, remote, adjustment.amount);
     };
     return this.runtime.mutate({
       operation,
@@ -241,8 +254,40 @@ export class CreditWalletService {
     wallet: CreditWalletKey,
     kind: CreditWalletTransaction["kind"],
     remote: ProviderCreditTransaction,
+    expectedAmount: string,
     reversalOf?: CreditTransactionId,
+    originalExternalId?: string,
   ): Promise<CreditWalletTransaction> {
+    if (
+      typeof remote.externalId !== "string" ||
+      remote.externalId.trim().length === 0 ||
+      (originalExternalId !== undefined && remote.externalId === originalExternalId)
+    )
+      throw this.#error(
+        "provider_response_invalid",
+        `credit_wallet.${kind}`,
+        "Invalid provider credit transaction identifier",
+      );
+    let validatedAmount: string;
+    let occurredAt: ReturnType<typeof parseIsoDateTime>;
+    let reference: string;
+    try {
+      validatedAmount = parseCreditAmount(remote.amount);
+      occurredAt = parseIsoDateTime(remote.occurredAt);
+      reference = label(remote.reference, "reference");
+    } catch {
+      throw this.#error(
+        "provider_response_invalid",
+        `credit_wallet.${kind}`,
+        "Invalid provider credit transaction payload",
+      );
+    }
+    if (validatedAmount !== expectedAmount)
+      throw this.#error(
+        "provider_response_invalid",
+        `credit_wallet.${kind}`,
+        "Provider credit transaction amount does not match request",
+      );
     const digest = await context.crypto.sha256(
       new TextEncoder().encode(
         JSON.stringify([
@@ -258,9 +303,9 @@ export class CreditWalletService {
       name: wallet.name,
       id: parseId<"CreditTransactionId">(`ctx_${digest}`, "ctx"),
       kind,
-      amount: remote.amount,
-      reference: remote.reference,
-      occurredAt: remote.occurredAt,
+      amount: validatedAmount,
+      reference,
+      occurredAt,
       ...(reversalOf === undefined ? {} : { reversalOf }),
     };
     await this.runtime.options.store.insertResource({
@@ -277,7 +322,12 @@ export class CreditWalletService {
   }
 
   #error(
-    code: "invalid_request" | "unsupported_capability" | "conflict" | "not_found",
+    code:
+      | "invalid_request"
+      | "unsupported_capability"
+      | "conflict"
+      | "not_found"
+      | "provider_response_invalid",
     operation: string,
     message: string,
   ) {

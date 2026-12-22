@@ -3,6 +3,7 @@ import {
   money,
   parseId,
   parseIdempotencyKey,
+  transitionPayment,
   type ConnectionRef,
   type Price,
 } from "@polybill/core";
@@ -66,6 +67,22 @@ describe("refund ledger contract", () => {
       cancelUrl: "https://merchant.example/cancel",
     });
     store.seedMapping(tenantId, connection.id, "payment", created.payment.id, "pay_external_1");
+    await expect(
+      refunds.create({
+        idempotencyKey: parseIdempotencyKey("refund:create:pending"),
+        paymentId: created.payment.id,
+        amount: money("1000", "USD"),
+      }),
+    ).rejects.toMatchObject({ code: "conflict" });
+    await store.commitResource({
+      tenantId,
+      connectionId: connection.id,
+      provider: connection.provider,
+      entityType: "payment",
+      entityId: created.payment.id,
+      value: transitionPayment(created.payment, "succeeded"),
+      occurredAt: created.order.createdAt,
+    });
 
     const first = await refunds.create({
       idempotencyKey: parseIdempotencyKey("refund:create:0001"),

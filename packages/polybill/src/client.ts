@@ -44,7 +44,7 @@ import {
   type LicensingStore,
   type SecretCrypto,
 } from "@polybill/licensing";
-import { MigrationRunner, type MigrationStore, type MigrationTarget } from "@polybill/migration";
+import { MigrationRunner, type MigrationRunnerOptions } from "@polybill/migration";
 import {
   createWebhookConsumer,
   createWebhookHandler,
@@ -75,10 +75,7 @@ export interface PolybillOptions {
     readonly store: LicensingStore;
     readonly crypto: SecretCrypto;
   };
-  readonly migration?: {
-    readonly store: MigrationStore;
-    readonly target: MigrationTarget;
-  };
+  readonly migration?: MigrationRunnerOptions;
   readonly webhooks?: {
     readonly resolver: WebhookConnectionResolver;
     readonly inbox: WebhookInboxStore;
@@ -237,6 +234,8 @@ export function createPolybill(options: PolybillOptions): PolybillClient {
             connection: options.connection,
             credentials: options.credentials,
             provider: options.adapter.moderation,
+            crypto,
+            ids,
             clock,
             fetch,
             ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
@@ -268,16 +267,23 @@ export function createPolybill(options: PolybillOptions): PolybillClient {
       } as const;
       const items = snapshot.capabilities["subscription.change_items"];
       const reads = snapshot.capabilities["subscription.read"];
+      const existingCredit = snapshot.capabilities["usage.credit"];
+      const existingSchedule = snapshot.capabilities["subscription.schedule"];
       return {
         ...snapshot,
         capabilities: {
           ...snapshot.capabilities,
-          "usage.credit": {
-            ...emulated,
-            fidelity: "exact",
-            constraints: { providerWallet: false, negativeBalance: false },
-          },
-          ...(items !== undefined &&
+          ...(existingCredit?.support === "native"
+            ? {}
+            : {
+                "usage.credit": {
+                  ...emulated,
+                  fidelity: "exact",
+                  constraints: { providerWallet: false, negativeBalance: false },
+                },
+              }),
+          ...(existingSchedule?.support !== "native" &&
+          items !== undefined &&
           items.support !== "unsupported" &&
           reads !== undefined &&
           reads.support !== "unsupported"
@@ -304,6 +310,7 @@ async function providerContext(
     readonly tenantId: TenantId;
     readonly connection: ConnectionRef;
     readonly credentials: ResolvedCredentials | CredentialResolver;
+    readonly store: ApplicationStore;
     readonly crypto: CryptoPort;
     readonly clock: Clock;
     readonly ids: IdGenerator;
@@ -312,6 +319,7 @@ async function providerContext(
   },
   idempotencyKey: ProviderContext["idempotencyKey"],
 ): Promise<ProviderContext> {
+  await options.store.bindConnection(options.connection);
   const now = options.clock.now();
   const credentials =
     typeof options.credentials === "function" ? await options.credentials() : options.credentials;

@@ -77,14 +77,14 @@ export class CustomerService {
   }
 
   async update(id: CustomerId, command: UpdateCustomerCommand): Promise<Customer> {
-    const current = await this.get(id);
-    if (current === undefined) throw notFound("customer.update");
     return this.#runtime.mutate({
       operation: "customer.update",
       key: command.idempotencyKey,
       payload: { id, ...command },
       decodeReplay: decodeCustomer,
       execute: async (context) => {
+        const current = await this.get(id);
+        if (current === undefined) throw notFound("customer.update");
         await this.#runtime.requireCapability("customer.update", context);
         const port = this.#runtime.options.adapter.customers?.update;
         if (port === undefined) throw unsupported("customer.update");
@@ -107,14 +107,14 @@ export class CustomerService {
   }
 
   async refresh(id: CustomerId, idempotencyKey: IdempotencyKey): Promise<Customer> {
-    const current = await this.get(id);
-    if (current === undefined) throw notFound("customer.read");
     return this.#runtime.mutate({
       operation: "customer.refresh",
       key: idempotencyKey,
       payload: { id },
       decodeReplay: decodeCustomer,
       execute: async (context) => {
+        const current = await this.get(id);
+        if (current === undefined) throw notFound("customer.read");
         await this.#runtime.requireCapability("customer.read", context);
         const port = this.#runtime.options.adapter.customers?.get;
         if (port === undefined) throw unsupported("customer.read");
@@ -139,14 +139,14 @@ export class CustomerService {
   }
 
   async tombstone(id: CustomerId, idempotencyKey: IdempotencyKey): Promise<Customer> {
-    const current = await this.get(id);
-    if (current === undefined) throw notFound("customer.delete");
     return this.#runtime.mutate({
       operation: "customer.delete",
       key: idempotencyKey,
       payload: { id },
       decodeReplay: decodeCustomer,
       execute: async (context) => {
+        const current = await this.get(id);
+        if (current === undefined) throw notFound("customer.delete");
         await this.#runtime.requireCapability("customer.delete", context);
         const port = this.#runtime.options.adapter.customers?.tombstone;
         if (port === undefined) throw unsupported("customer.delete");

@@ -39,6 +39,19 @@ export async function commitRemoteCheckout(
       connectionId: options.connection.id,
       retryable: true,
     });
+  if (
+    prepared.discountReservationId === undefined &&
+    remote.value.total !== undefined &&
+    (remote.value.total.currency !== prepared.providerCommand.total.currency ||
+      remote.value.total.amount !== prepared.providerCommand.total.amount)
+  )
+    throw new PolybillError("Provider checkout total does not match the canonical quote", {
+      code: "outcome_unknown",
+      operation: "checkout.verify_total",
+      provider: options.connection.provider,
+      connectionId: options.connection.id,
+      retryable: true,
+    });
   const result = toCheckoutResult(options, prepared, remote.value, remote.warnings);
   await options.store.commitCheckout({
     tenantId: options.tenantId,

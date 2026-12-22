@@ -2,6 +2,7 @@ import {
   PolybillError,
   addMoney,
   compareMoney,
+  money,
   parseId,
   type IdempotencyKey,
   type Money,
@@ -30,14 +31,45 @@ export class RefundService {
   }
 
   async create(command: CreateRefundCommand): Promise<Refund> {
+    let requestedAmount: Money | undefined;
+    if (command.amount !== undefined) {
+      try {
+        requestedAmount = money(command.amount.amount, command.amount.currency);
+      } catch {
+        throw invalidRefundRequest("Refund amount must be a valid Money value", "refund.create");
+      }
+      if (BigInt(requestedAmount.amount) <= 0n)
+        throw invalidRefundRequest("Refund amount must be positive", "refund.create");
+    }
     return this.#runtime.mutate({
       operation: "refund.create",
       key: command.idempotencyKey,
       payload: command,
       decodeReplay: decodeRefund,
       execute: async (context) => {
-        const key = command.amount === undefined ? "refund.full" : "refund.partial";
-        await this.#runtime.requireCapability(key, context);
+        const payment = await this.#runtime.options.store.getResource<Payment>(
+          this.#runtime.options.tenantId,
+          "payment",
+          command.paymentId,
+        );
+        if (payment === undefined) throw missingPayment("refund.create", command.paymentId);
+        if (payment.status !== "succeeded")
+          throw new PolybillError("Only succeeded payments can be refunded", {
+            code: "conflict",
+            operation: "refund.create",
+            retryable: false,
+          });
+        const pendingBefore = payment.pendingRefundAmount ?? moneyZero(payment.amount);
+        const committed = addMoney(payment.refundedAmount, pendingBefore);
+        const remaining = subtractMoney(payment.amount, committed);
+        if (compareMoney(remaining, moneyZero(payment.amount)) === 0)
+          throw invalidRefundRequest("Payment has no refundable balance", "refund.create");
+        const isPartial =
+          requestedAmount !== undefined || compareMoney(remaining, payment.amount) !== 0;
+        await this.#runtime.requireCapability(
+          isPartial ? "refund.partial" : "refund.full",
+          context,
+        );
         const port = this.#runtime.options.adapter.refunds?.create;
         if (port === undefined) throw unsupported();
         const externalPaymentId = requireExternalId(
@@ -49,32 +81,19 @@ export class RefundService {
           ),
           "refund.create",
         );
-        const payment = await this.#runtime.options.store.getResource<Payment>(
-          this.#runtime.options.tenantId,
-          "payment",
-          command.paymentId,
-        );
-        if (payment === undefined) throw missingPayment("refund.create", command.paymentId);
-        const remaining = subtractMoney(payment.amount, payment.refundedAmount);
-        if (compareMoney(remaining, moneyZero(payment.amount)) === 0)
-          throw refundInvalid("Payment has no refundable balance", "refund.create");
         if (
-          command.amount !== undefined &&
-          (command.amount.currency !== payment.amount.currency ||
-            BigInt(command.amount.amount) <= 0 ||
-            BigInt(command.amount.amount) > BigInt(remaining.amount))
+          requestedAmount !== undefined &&
+          (requestedAmount.currency !== payment.amount.currency ||
+            BigInt(requestedAmount.amount) > BigInt(remaining.amount))
         )
-          throw new PolybillError(
+          throw invalidRefundRequest(
             "Refund amount must match the payment currency and remaining balance",
-            {
-              code: "invalid_request",
-              operation: "refund.create",
-              retryable: false,
-            },
+            "refund.create",
           );
         const remote = await port(context, {
           externalPaymentId,
-          ...(command.amount === undefined ? {} : { amount: command.amount }),
+          expectedAmount: requestedAmount ?? remaining,
+          ...(isPartial ? { amount: requestedAmount ?? remaining } : {}),
           ...(command.reason === undefined ? {} : { reason: command.reason }),
           metadata: command.metadata ?? {},
         });
@@ -89,12 +108,12 @@ export class RefundService {
         validateRemoteAmount(
           remote.value.amount,
           payment,
-          command.amount,
+          requestedAmount,
           remaining,
           remote.value.status,
         );
         if (
-          command.amount === undefined &&
+          requestedAmount === undefined &&
           (remote.value.status === "pending" || remote.value.status === "succeeded") &&
           compareMoney(remote.value.amount, remaining) !== 0
         )
@@ -109,23 +128,34 @@ export class RefundService {
           status: remote.value.status,
           evidence: [],
         };
-        const commits: ResourceCommit[] = [
-          {
-            tenantId: this.#runtime.options.tenantId,
-            connectionId: this.#runtime.options.connection.id,
-            provider: this.#runtime.options.connection.provider,
-            entityType: "refund",
-            entityId: refund.id,
-            externalId: remote.value.externalId,
-            value: refund,
-            evidence: remote.evidence,
-            occurredAt: this.#runtime.options.clock.now(),
-          },
-        ];
-        commits.push(
-          ...(await this.#projectPaymentCommits(payment, undefined, refund, remote.evidence)),
-        );
-        await this.#commitAfterRemote(commits, "refund.commit");
+        await this.#commitWithRetry("refund.commit", async () => {
+          const latestPayment =
+            (await this.#runtime.options.store.getResource<Payment>(
+              this.#runtime.options.tenantId,
+              "payment",
+              command.paymentId,
+            )) ?? payment;
+          const commits: ResourceCommit[] = [
+            {
+              tenantId: this.#runtime.options.tenantId,
+              connectionId: this.#runtime.options.connection.id,
+              provider: this.#runtime.options.connection.provider,
+              entityType: "refund",
+              entityId: refund.id,
+              externalId: remote.value.externalId,
+              value: refund,
+              evidence: remote.evidence,
+              occurredAt: this.#runtime.options.clock.now(),
+            },
+            ...(await this.#projectPaymentCommits(
+              latestPayment,
+              undefined,
+              refund,
+              remote.evidence,
+            )),
+          ];
+          return commits;
+        });
         return refund;
       },
     });
@@ -135,19 +165,19 @@ export class RefundService {
   }
 
   async refresh(id: Refund["id"], idempotencyKey: IdempotencyKey): Promise<Refund> {
-    const current = await this.get(id);
-    if (current === undefined)
-      throw new PolybillError("Canonical refund was not found", {
-        code: "not_found",
-        operation: "refund.refresh",
-        retryable: false,
-      });
     return this.#runtime.mutate({
       operation: "refund.refresh",
       key: idempotencyKey,
       payload: { id },
       decodeReplay: decodeRefund,
       execute: async (context) => {
+        const current = await this.get(id);
+        if (current === undefined)
+          throw new PolybillError("Canonical refund was not found", {
+            code: "not_found",
+            operation: "refund.refresh",
+            retryable: false,
+          });
         const port = this.#runtime.options.adapter.refunds?.get;
         if (port === undefined) throw unsupported();
         const externalId = requireExternalId(
@@ -174,52 +204,71 @@ export class RefundService {
             "Provider refund identity does not match its mapping",
             "refund.refresh",
           );
-        if (remote.value.status === "unknown")
+        const remoteStatus = remote.value.status;
+        if (remoteStatus === "unknown")
           throw new PolybillError("Provider returned an unknown refund status", {
             code: "provider_response_invalid",
             operation: "refund.refresh",
             retryable: false,
           });
-        const payment = await this.#runtime.options.store.getResource<Payment>(
-          this.#runtime.options.tenantId,
-          "payment",
-          current.paymentId,
-        );
-        if (payment === undefined) throw missingPayment("refund.refresh", current.paymentId);
-        const remainingBefore = addMoney(
-          subtractMoney(payment.amount, payment.refundedAmount),
-          current.status === "succeeded" ? current.amount : moneyZero(payment.amount),
-        );
-        validateRemoteAmount(
-          remote.value.amount,
-          payment,
-          undefined,
-          remainingBefore,
-          remote.value.status,
-        );
-        const refund: Refund = {
-          ...current,
-          amount: remote.value.amount,
-          status: remote.value.status,
-        };
-        const commits: ResourceCommit[] = [
-          {
-            tenantId: this.#runtime.options.tenantId,
-            connectionId: this.#runtime.options.connection.id,
-            provider: this.#runtime.options.connection.provider,
-            entityType: "refund",
-            entityId: id,
-            externalId,
-            value: refund,
-            evidence: remote.evidence,
-            occurredAt: this.#runtime.options.clock.now(),
-          },
-        ];
-        commits.push(
-          ...(await this.#projectPaymentCommits(payment, current, refund, remote.evidence)),
-        );
-        await this.#commitAfterRemote(commits, "refund.refresh.commit");
-        return refund;
+        let committedRefund: Refund | undefined;
+        await this.#commitWithRetry("refund.refresh.commit", async () => {
+          const latestRefund = (await this.get(id)) ?? current;
+          const payment = await this.#runtime.options.store.getResource<Payment>(
+            this.#runtime.options.tenantId,
+            "payment",
+            latestRefund.paymentId,
+          );
+          if (payment === undefined) throw missingPayment("refund.refresh", latestRefund.paymentId);
+          const zero = moneyZero(payment.amount);
+          const pendingBefore = payment.pendingRefundAmount ?? zero;
+          const reservedBefore = addMoney(payment.refundedAmount, pendingBefore);
+          const accountedSucceeded =
+            latestRefund.status === "succeeded"
+              ? compareMoney(payment.refundedAmount, latestRefund.amount) >= 0
+                ? latestRefund.amount
+                : payment.refundedAmount
+              : zero;
+          const accountedPending = accountedPendingBefore(payment, latestRefund, zero);
+          const unclampedRemaining = addMoney(
+            subtractMoney(payment.amount, reservedBefore),
+            addMoney(accountedSucceeded, accountedPending),
+          );
+          const remainingBefore =
+            compareMoney(unclampedRemaining, payment.amount) > 0
+              ? payment.amount
+              : unclampedRemaining;
+          validateRemoteAmount(
+            remote.value.amount,
+            payment,
+            undefined,
+            remainingBefore,
+            remoteStatus,
+          );
+          const refund: Refund = {
+            ...latestRefund,
+            amount: remote.value.amount,
+            status: remoteStatus,
+          };
+          committedRefund = refund;
+          return [
+            {
+              tenantId: this.#runtime.options.tenantId,
+              connectionId: this.#runtime.options.connection.id,
+              provider: this.#runtime.options.connection.provider,
+              entityType: "refund",
+              entityId: id,
+              externalId,
+              expectedPreviousValue: latestRefund,
+              value: refund,
+              evidence: remote.evidence,
+              occurredAt: this.#runtime.options.clock.now(),
+            },
+            ...(await this.#projectPaymentCommits(payment, latestRefund, refund, remote.evidence)),
+          ];
+        });
+        if (committedRefund === undefined) throw new Error("Refund refresh did not produce state");
+        return committedRefund;
       },
     });
   }
@@ -230,11 +279,53 @@ export class RefundService {
     next: Refund,
     evidence: unknown,
   ): Promise<readonly ResourceCommit[]> {
-    const before = previous?.status === "succeeded" ? previous.amount : moneyZero(payment.amount);
-    const after = next.status === "succeeded" ? next.amount : moneyZero(payment.amount);
-    const base = subtractMoney(payment.refundedAmount, before);
-    const refundedAmount = addMoney(base, after);
-    const projected: Payment = { ...payment, refundedAmount };
+    const zero = moneyZero(payment.amount);
+    const beforeSucceeded =
+      previous?.status === "succeeded"
+        ? compareMoney(payment.refundedAmount, previous.amount) >= 0
+          ? previous.amount
+          : payment.refundedAmount
+        : zero;
+    const afterSucceeded = next.status === "succeeded" ? next.amount : zero;
+    const beforePending = accountedPendingBefore(payment, previous, zero);
+    const afterPending = isPendingRefund(next.status) ? next.amount : zero;
+    const refundedAmount = addMoney(
+      subtractMoney(payment.refundedAmount, beforeSucceeded),
+      afterSucceeded,
+    );
+    const currentPending = payment.pendingRefundAmount ?? zero;
+    const pendingRefundAmount = addMoney(
+      subtractMoney(currentPending, beforePending),
+      afterPending,
+    );
+    if (compareMoney(addMoney(refundedAmount, pendingRefundAmount), payment.amount) > 0)
+      throw new PolybillError("Concurrent refund exceeded the refundable payment balance", {
+        code: "outcome_unknown",
+        operation: "refund.commit",
+        provider: this.#runtime.options.connection.provider,
+        connectionId: this.#runtime.options.connection.id,
+        retryable: true,
+      });
+    const projected: Payment = {
+      ...payment,
+      refundedAmount,
+      ...(compareMoney(pendingRefundAmount, zero) === 0 ? {} : { pendingRefundAmount }),
+    };
+    if (compareMoney(pendingRefundAmount, zero) === 0 && "pendingRefundAmount" in projected) {
+      const { pendingRefundAmount: _removed, ...clean } = projected;
+      void _removed;
+      return this.#paymentAndOrderCommits(clean, payment, previous, refundedAmount, evidence);
+    }
+    return this.#paymentAndOrderCommits(projected, payment, previous, refundedAmount, evidence);
+  }
+
+  async #paymentAndOrderCommits(
+    projected: Payment,
+    payment: Payment,
+    previous: Refund | undefined,
+    refundedAmount: Money,
+    evidence: unknown,
+  ): Promise<readonly ResourceCommit[]> {
     const commits: ResourceCommit[] = [
       {
         tenantId: this.#runtime.options.tenantId,
@@ -242,6 +333,7 @@ export class RefundService {
         provider: this.#runtime.options.connection.provider,
         entityType: "payment",
         entityId: payment.id,
+        expectedPreviousValue: payment,
         value: projected,
         evidence,
         occurredAt: this.#runtime.options.clock.now(),
@@ -260,7 +352,9 @@ export class RefundService {
         ? "refunded"
         : compareMoney(refundedAmount, moneyZero(payment.amount)) > 0
           ? "partially_refunded"
-          : order.paymentStatus;
+          : previous?.status === "succeeded"
+            ? "paid"
+            : order.paymentStatus;
     if (paymentStatus === order.paymentStatus) {
       return commits;
     }
@@ -270,6 +364,7 @@ export class RefundService {
       provider: this.#runtime.options.connection.provider,
       entityType: "order",
       entityId: order.id,
+      expectedPreviousValue: order,
       value: { ...order, paymentStatus },
       evidence,
       occurredAt: this.#runtime.options.clock.now(),
@@ -277,20 +372,53 @@ export class RefundService {
     return commits;
   }
 
-  async #commitAfterRemote(commits: readonly ResourceCommit[], operation: string): Promise<void> {
-    try {
-      await this.#runtime.options.store.commitResources(commits);
-    } catch (cause) {
-      throw new PolybillError("Refund was accepted but canonical persistence failed", {
-        code: "outcome_unknown",
-        operation,
-        provider: this.#runtime.options.connection.provider,
-        connectionId: this.#runtime.options.connection.id,
-        retryable: true,
-        cause,
-      });
+  async #commitWithRetry(
+    operation: string,
+    buildCommits: () => Promise<readonly ResourceCommit[]>,
+  ): Promise<void> {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const commits = await buildCommits();
+      try {
+        await this.#runtime.options.store.commitResources(commits);
+        return;
+      } catch (cause) {
+        if (cause instanceof PolybillError && cause.code === "conflict" && cause.retryable)
+          continue;
+        throw new PolybillError("Refund was accepted but canonical persistence failed", {
+          code: "outcome_unknown",
+          operation,
+          provider: this.#runtime.options.connection.provider,
+          connectionId: this.#runtime.options.connection.id,
+          retryable: true,
+          cause,
+        });
+      }
     }
+    throw new PolybillError("Refund persistence conflicted after concurrent updates", {
+      code: "outcome_unknown",
+      operation,
+      provider: this.#runtime.options.connection.provider,
+      connectionId: this.#runtime.options.connection.id,
+      retryable: true,
+    });
   }
+}
+
+function accountedPendingBefore(
+  payment: Payment,
+  previous: Refund | undefined,
+  zero: Money,
+): Money {
+  if (previous === undefined || !isPendingRefund(previous.status)) return zero;
+  // Legacy payment snapshots created before pendingRefundAmount existed have undefined here.
+  if (payment.pendingRefundAmount === undefined) return zero;
+  if (compareMoney(payment.pendingRefundAmount, previous.amount) < 0)
+    throw new PolybillError("Payment pending refund balance drifted before refresh", {
+      code: "conflict",
+      operation: "refund.refresh",
+      retryable: true,
+    });
+  return previous.amount;
 }
 
 function validateRemoteAmount(
@@ -325,6 +453,18 @@ function moneyZero(value: Money): Money {
 function missingPayment(operation: string, paymentId: PaymentId): PolybillError {
   return new PolybillError(`Canonical payment ${paymentId} was not found`, {
     code: "not_found",
+    operation,
+    retryable: false,
+  });
+}
+
+function isPendingRefund(status: Refund["status"]): boolean {
+  return status === "pending" || status === "requires_action";
+}
+
+function invalidRefundRequest(message: string, operation: string): PolybillError {
+  return new PolybillError(message, {
+    code: "invalid_request",
     operation,
     retryable: false,
   });

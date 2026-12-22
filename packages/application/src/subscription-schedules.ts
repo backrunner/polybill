@@ -225,15 +225,41 @@ export class SubscriptionScheduleService {
       });
     if (sameItems(current.items, phase.items)) return this.#advance(record, value, current);
     const attempted = { ...value, state: "attempted" as const };
-    const claimed: BillingRecord = { ...record, version: record.version + 1, value: attempted };
+    const leaseMs = Math.max((this.runtime.options.timeoutMs ?? 10_000) * 2, 120_000);
+    const leaseUntil = parseIsoDateTime(
+      new Date(Date.parse(this.runtime.options.clock.now()) + leaseMs).toISOString(),
+    );
+    const claimed: BillingRecord = {
+      ...record,
+      version: record.version + 1,
+      dueAt: leaseUntil,
+      value: attempted,
+    };
     if (!(await this.store.putBillingRecord(this.#scope(), claimed, record.version)))
       throw failure("conflict");
     const key = parseIdempotencyKey(`${value.id}:${value.phase}`);
     // The attempted record survives transport failure, process death, and a lost store response.
-    const changed = await this.subscriptions.changeItems(value.subscriptionId, key, phase.items, {
-      timing: "immediately",
-      proration: phase.proration,
-    });
+    let changed: Subscription;
+    try {
+      changed = await this.subscriptions.changeItems(value.subscriptionId, key, phase.items, {
+        timing: "immediately",
+        proration: phase.proration,
+      });
+    } catch (error) {
+      // Release the in-flight lease so the next runDue() can immediately reconcile the attempt.
+      await this.store
+        .putBillingRecord(
+          this.#scope(),
+          {
+            ...claimed,
+            version: claimed.version + 1,
+            dueAt: this.runtime.options.clock.now(),
+          },
+          claimed.version,
+        )
+        .catch(() => undefined);
+      throw error;
+    }
     return this.#advance(claimed, attempted, changed);
   }
 

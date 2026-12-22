@@ -8,10 +8,13 @@ import {
   PolybillError,
   addMoney,
   checkCommercialPolicy,
+  money,
   multiplyMoney,
   parseId,
   parseIsoDateTime,
+  validateBillingInterval,
   type CustomerId,
+  type EvidenceId,
   type IdempotencyKey,
   type Money,
   type PriceModel,
@@ -53,14 +56,22 @@ export class AdHocCheckoutService {
   readonly #options: CheckoutServiceOptions;
 
   constructor(options: CheckoutServiceOptions) {
+    if (
+      options.connection.tenantId !== options.tenantId ||
+      options.adapter.descriptor.name !== options.connection.provider
+    )
+      throw new PolybillError("Connection does not match the requested tenant and provider", {
+        code: "invalid_request",
+        operation: "checkout.initialize",
+        retryable: false,
+      });
     this.#options = options;
   }
 
   async create(command: CreateAdHocCheckoutCommand): Promise<CreateCheckoutResult> {
     assertInput(command);
-    const attempt = trackMutation(await this.#context(command.idempotencyKey));
-    const context = attempt.context;
-    await this.#assertCapability(context, command.items.length);
+    const baseContext = await this.#context(command.idempotencyKey);
+    const commercialTermsRef = await this.#assertCapability(baseContext, command.items.length);
     const scope: IdempotencyScope = {
       tenantId: this.#options.tenantId,
       connectionId: this.#options.connection.id,
@@ -79,6 +90,16 @@ export class AdHocCheckoutService {
       );
 
     let remoteObserved = false;
+    let markerAttempted = false;
+    const attempt = trackMutation(
+      baseContext,
+      claim.kind === "claimed"
+        ? async () => {
+            markerAttempted = true;
+            await this.#options.store.markUnknown(scope, claim.leaseToken);
+          }
+        : undefined,
+    );
     try {
       const checkout = this.#options.adapter.checkout;
       if (checkout === undefined) throw unsupported(this.#options);
@@ -87,7 +108,7 @@ export class AdHocCheckoutService {
           throw commandError("outcome_unknown", this.#options);
         const prepared = parseStoredPreparedCheckout(claim.recoveryContext);
         const recovered = await checkout.recoverByIdempotencyKey(
-          context,
+          baseContext,
           command.idempotencyKey,
           prepared.providerCommand,
           prepared.attemptedAt,
@@ -96,12 +117,22 @@ export class AdHocCheckoutService {
         remoteObserved = true;
         return await this.#commit(scope, claim.leaseToken, prepared, recovered);
       }
-      const prepared = prepare(command, this.#options);
+      const externalCustomerId =
+        command.customerId === undefined
+          ? undefined
+          : await this.#options.store.getExternalId(
+              this.#options.tenantId,
+              this.#options.connection.id,
+              "customer",
+              command.customerId,
+            );
+      const prepared = prepare(command, this.#options, commercialTermsRef, externalCustomerId);
       await this.#options.store.saveRecoveryContext(scope, claim.leaseToken, prepared);
-      const remote = await checkout.create(context, prepared.providerCommand);
+      const remote = await checkout.create(attempt.context, prepared.providerCommand);
       remoteObserved = true;
       return await this.#commit(scope, claim.leaseToken, prepared, remote);
     } catch (error) {
+      if (markerAttempted) throw error;
       if (
         (error instanceof PolybillError &&
           (error.code === "outcome_unknown" || error.code === "provider_unavailable")) ||
@@ -120,7 +151,7 @@ export class AdHocCheckoutService {
     }
   }
 
-  async #assertCapability(context: ProviderContext, itemCount: number): Promise<void> {
+  async #assertCapability(context: ProviderContext, itemCount: number): Promise<EvidenceId> {
     const snapshot = await this.#options.adapter.getCapabilities(context);
     for (const key of ["checkout.hosted", "checkout.ad_hoc_price"] as const) {
       const capability = snapshot.capabilities[key];
@@ -132,7 +163,10 @@ export class AdHocCheckoutService {
     }
     if (itemCount > 1) {
       const multi = snapshot.capabilities["checkout.multi_item"];
-      if (multi?.support !== "native" && multi?.support !== "emulated")
+      if (
+        (multi?.support !== "native" && multi?.support !== "emulated") ||
+        !multi.environments.includes(this.#options.connection.environment)
+      )
         throw unsupported(this.#options, "Provider does not support multi-item checkout");
     }
     const violations = checkCommercialPolicy(
@@ -147,6 +181,7 @@ export class AdHocCheckoutService {
         connectionId: this.#options.connection.id,
         retryable: false,
       });
+    return snapshot.commercialTerms.evidenceRef;
   }
 
   async #context(idempotencyKey: IdempotencyKey): Promise<ProviderContext> {
@@ -183,6 +218,8 @@ export class AdHocCheckoutService {
 function prepare(
   command: CreateAdHocCheckoutCommand,
   options: CheckoutServiceOptions,
+  commercialTermsRef: EvidenceId,
+  externalCustomerId: string | undefined,
 ): StoredPreparedCheckout {
   const lines = command.items.map((item) => ({
     skuId: item.skuId,
@@ -201,12 +238,13 @@ function prepare(
     attemptedAt: options.clock.now(),
     checkoutId: parseId<"CheckoutId">(options.ids.next("chk"), "chk"),
     paymentId: parseId<"PaymentId">(options.ids.next("pay"), "pay"),
-    commercialTermsRef: parseId<"EvidenceId">(options.ids.next("evi"), "evi"),
+    commercialTermsRef,
     evidenceId: parseId<"EvidenceId">(options.ids.next("evi"), "evi"),
     lines,
     providerCommand: {
       orderId,
       ...(command.customerId === undefined ? {} : { customerId: command.customerId }),
+      ...(externalCustomerId === undefined ? {} : { externalCustomerId }),
       ...(command.customerEmail === undefined ? {} : { customerEmail: command.customerEmail }),
       lines,
       grossTotal: total,
@@ -227,19 +265,33 @@ function assertInput(command: CreateAdHocCheckoutCommand): void {
 }
 
 function unitAmount(price: PriceModel, explicit: Money | undefined): Money {
+  if (price.kind === "recurring" || price.kind === "seat") validateBillingInterval(price.interval);
   if (price.kind !== "custom") {
     if (explicit !== undefined)
       throw invalidCheckout("An explicit unit amount is only valid for a custom price");
-    return fixedUnitAmount(price);
+    const fixed = fixedUnitAmount(price);
+    return money(fixed.amount, fixed.currency);
   }
   if (explicit === undefined) throw invalidCheckout("A custom price requires an explicit amount");
+  let parsed: Money;
+  try {
+    parsed = money(explicit.amount, explicit.currency);
+  } catch {
+    throw invalidCheckout("The custom price amount must be valid Money");
+  }
   if (price.minimum !== undefined) {
-    if (explicit.currency !== price.minimum.currency)
+    let min: Money;
+    try {
+      min = money(price.minimum.amount, price.minimum.currency);
+    } catch {
+      throw invalidCheckout("The custom price minimum must be valid Money");
+    }
+    if (parsed.currency !== min.currency)
       throw invalidCheckout("The custom price currency does not match its minimum");
-    if (BigInt(explicit.amount) < BigInt(price.minimum.amount))
+    if (BigInt(parsed.amount) < BigInt(min.amount))
       throw invalidCheckout("The custom price is below its minimum");
   }
-  return explicit;
+  return parsed;
 }
 
 function unsupported(options: CheckoutServiceOptions, message = "Hosted checkout is unsupported") {

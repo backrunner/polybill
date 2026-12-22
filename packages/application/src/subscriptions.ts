@@ -57,6 +57,7 @@ export class SubscriptionService {
       decodeReplay: decodeSubscription,
       execute: async (context) => {
         await this.#runtime.requireCapability("subscription.create", context);
+        await this.#runtime.requireCommercialPolicy("subscription.create", context);
         if (command.trial !== undefined)
           await this.#runtime.requireCapability("subscription.trial", context);
         const port = this.#runtime.options.adapter.subscriptions?.create;
@@ -133,6 +134,9 @@ export class SubscriptionService {
       "change_items",
       { items, policy },
       async (context, externalId, current) => {
+        await this.#runtime.requireCommercialPolicy("subscription.change_items", context);
+        if (policy.proration !== "none")
+          await this.#runtime.requireCapability("subscription.proration", context);
         const port = this.#runtime.options.adapter.subscriptions?.changeItems;
         if (port === undefined) throw unsupported("subscription.change_items");
         const desired = await this.#externalItems(items);
@@ -173,6 +177,14 @@ export class SubscriptionService {
   ): Promise<Subscription> {
     return this.#update(id, key, "pause", { policy }, async (context, externalId) => {
       assertSubscriptionPausePolicy(policy, context.clock.now());
+      if (policy.timing === "period_end" && policy.invoiceBehavior !== "stop_billing")
+        throw new PolybillError("Period-end collection pauses are unsupported", {
+          code: "unsupported_capability",
+          operation: "subscription.pause",
+          provider: context.connection.provider,
+          connectionId: context.connection.id,
+          retryable: false,
+        });
       const port = this.#runtime.options.adapter.subscriptions?.pause;
       if (port === undefined) throw unsupported("subscription.pause");
       const result = await port(context, externalId, policy);

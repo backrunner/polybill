@@ -127,7 +127,7 @@ export class D1LicensingStore extends D1EntitlementStore implements LicensingSto
     };
     const inserted = await this.#db
       .prepare(
-        `INSERT INTO polybill_license_instances (tenant_id, instance_id, license_id, instance_ref, device_digest, activated_at, last_validated_at) SELECT ?, ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM polybill_license_instances WHERE tenant_id = ? AND license_id = ? AND deactivated_at IS NULL) < ? AND EXISTS (SELECT 1 FROM polybill_entitlement_grants WHERE tenant_id = ? AND grant_id = ? AND status = 'active' AND (json_extract(value, '$.expiresAt') IS NULL OR json_extract(value, '$.expiresAt') > ?)) ON CONFLICT(tenant_id, license_id, instance_ref) DO NOTHING`,
+        `INSERT INTO polybill_license_instances (tenant_id, instance_id, license_id, instance_ref, device_digest, activated_at, last_validated_at) SELECT ?, ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM polybill_license_instances WHERE tenant_id = ? AND license_id = ? AND deactivated_at IS NULL) < ? AND EXISTS (SELECT 1 FROM polybill_licenses WHERE tenant_id = ? AND license_id = ? AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)) AND EXISTS (SELECT 1 FROM polybill_entitlement_grants WHERE tenant_id = ? AND grant_id = ? AND status = 'active' AND (json_extract(value, '$.expiresAt') IS NULL OR json_extract(value, '$.expiresAt') > ?)) ON CONFLICT(tenant_id, license_id, instance_ref) DO NOTHING`,
       )
       .bind(
         input.tenantId,
@@ -140,6 +140,9 @@ export class D1LicensingStore extends D1EntitlementStore implements LicensingSto
         input.tenantId,
         instance.licenseId,
         licenseRow.activation_limit,
+        input.tenantId,
+        instance.licenseId,
+        input.now,
         input.tenantId,
         grant.id,
         input.now,
@@ -212,7 +215,7 @@ export class D1LicensingStore extends D1EntitlementStore implements LicensingSto
       ),
     ];
     try {
-      await this.#writes.execute(statements, "license.redeem");
+      await this.#writes.execute(statements, "voucher.create_batch");
       return { kind: "created", batch, vouchers };
     } catch (error) {
       const raced = await this.#voucherBatchByIssuance(batch.tenantId, issuanceKey);
@@ -254,45 +257,54 @@ export class D1LicensingStore extends D1EntitlementStore implements LicensingSto
     if (denied !== undefined) return { kind: denied };
     const updated = consumeVoucher(voucher, input.redemption.value);
     const redemption: VoucherRedemption = { ...input.redemption, voucherId: voucher.id };
-    const results = await this.#writes.execute(
-      [
-        this.#db
-          .prepare(
-            `UPDATE polybill_vouchers SET status = ?, remaining_uses = ?, remaining_amount = ?, remaining_currency = ?, value = ?, update_token = ? WHERE tenant_id = ? AND voucher_id = ? AND status = ? AND remaining_uses = ? AND COALESCE(remaining_amount, '') = COALESCE(?, '') AND NOT EXISTS (SELECT 1 FROM polybill_voucher_redemptions WHERE tenant_id = ? AND idempotency_key = ?)`,
-          )
-          .bind(
-            updated.status,
-            updated.remainingUses,
-            updated.remainingValue?.amount ?? null,
-            updated.remainingValue?.currency ?? null,
-            JSON.stringify(updated),
-            input.redemption.idempotencyKey,
-            input.tenantId,
-            voucher.id,
-            voucher.status,
-            voucher.remainingUses,
-            voucher.remainingValue?.amount ?? null,
-            input.tenantId,
-            input.redemption.idempotencyKey,
-          ),
-        this.#db
-          .prepare(
-            `INSERT INTO polybill_voucher_redemptions (tenant_id, redemption_id, voucher_id, idempotency_key, request_hash, value) SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM polybill_vouchers WHERE tenant_id = ? AND voucher_id = ? AND update_token = ?)`,
-          )
-          .bind(
-            input.tenantId,
-            redemption.id,
-            voucher.id,
-            redemption.idempotencyKey,
-            requestHash,
-            JSON.stringify(redemption),
-            input.tenantId,
-            voucher.id,
-            input.redemption.idempotencyKey,
-          ),
-      ],
-      "license.issue",
-    );
+    let results;
+    try {
+      results = await this.#writes.execute(
+        [
+          this.#db
+            .prepare(
+              `UPDATE polybill_vouchers SET status = ?, remaining_uses = ?, remaining_amount = ?, remaining_currency = ?, value = ?, update_token = ? WHERE tenant_id = ? AND voucher_id = ? AND status = ? AND remaining_uses = ? AND COALESCE(remaining_amount, '') = COALESCE(?, '') AND NOT EXISTS (SELECT 1 FROM polybill_voucher_redemptions WHERE tenant_id = ? AND idempotency_key = ?)`,
+            )
+            .bind(
+              updated.status,
+              updated.remainingUses,
+              updated.remainingValue?.amount ?? null,
+              updated.remainingValue?.currency ?? null,
+              JSON.stringify(updated),
+              input.redemption.idempotencyKey,
+              input.tenantId,
+              voucher.id,
+              voucher.status,
+              voucher.remainingUses,
+              voucher.remainingValue?.amount ?? null,
+              input.tenantId,
+              input.redemption.idempotencyKey,
+            ),
+          this.#db
+            .prepare(
+              `INSERT INTO polybill_voucher_redemptions (tenant_id, redemption_id, voucher_id, idempotency_key, request_hash, value) SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM polybill_vouchers WHERE tenant_id = ? AND voucher_id = ? AND update_token = ?) AND NOT EXISTS (SELECT 1 FROM polybill_voucher_redemptions WHERE tenant_id = ? AND idempotency_key = ?) ON CONFLICT(tenant_id, idempotency_key) DO NOTHING`,
+            )
+            .bind(
+              input.tenantId,
+              redemption.id,
+              voucher.id,
+              redemption.idempotencyKey,
+              requestHash,
+              JSON.stringify(redemption),
+              input.tenantId,
+              voucher.id,
+              input.redemption.idempotencyKey,
+              input.tenantId,
+              redemption.idempotencyKey,
+            ),
+        ],
+        "voucher.redeem",
+      );
+    } catch (error) {
+      const raced = await this.#redemption(input.tenantId, input.redemption.idempotencyKey);
+      if (raced !== null) return this.#redemptionReplay(raced, requestHash);
+      throw error;
+    }
     if (changes(results[0]) === 1 && changes(results[1]) === 1)
       return { kind: "redeemed", voucher: updated, redemption };
     const raced = await this.#redemption(input.tenantId, input.redemption.idempotencyKey);
@@ -323,12 +335,13 @@ export class D1LicensingStore extends D1EntitlementStore implements LicensingSto
   ): Promise<ActivateLicenseResult> {
     if (row.deactivated_at !== null || row.device_digest !== input.instance.deviceDigest)
       return { kind: "conflict" };
-    await this.#db
+    const updated = await this.#db
       .prepare(
         "UPDATE polybill_license_instances SET last_validated_at = ? WHERE tenant_id = ? AND license_id = ? AND instance_ref = ? AND deactivated_at IS NULL",
       )
       .bind(input.now, input.tenantId, row.license_id, row.instance_ref)
       .run();
+    if (changes(updated) !== 1) return { kind: "conflict" };
     return {
       kind: "replay",
       instance: decodeLicenseInstance(

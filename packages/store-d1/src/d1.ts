@@ -99,13 +99,22 @@ export class D1WebhookInbox implements WebhookInboxStore {
     const outbox = events.map((event) =>
       this.#db
         .prepare(
-          "INSERT INTO polybill_outbox (tenant_id, event_id, destination, payload, state, available_at) VALUES (?, ?, 'application', ?, 'pending', ?) ON CONFLICT(event_id, destination) DO NOTHING",
+          "INSERT INTO polybill_outbox (tenant_id, event_id, destination, payload, state, available_at) SELECT ?, ?, 'application', ?, 'pending', ? WHERE EXISTS (SELECT 1 FROM polybill_inbox WHERE tenant_id = ? AND connection_id = ? AND environment = ? AND external_delivery_key = ? AND state != 'applied') ON CONFLICT(tenant_id, event_id, destination) DO NOTHING",
         )
-        .bind(event.tenantId, event.id, JSON.stringify(event), event.observedAt),
+        .bind(
+          event.tenantId,
+          event.id,
+          JSON.stringify(event),
+          event.observedAt,
+          record.tenantId,
+          record.connection.id,
+          record.connection.environment,
+          record.deliveryKey,
+        ),
     );
     const applied = this.#db
       .prepare(
-        "UPDATE polybill_inbox SET state = 'applied', attempts = attempts + 1, last_error_code = NULL WHERE tenant_id = ? AND connection_id = ? AND environment = ? AND external_delivery_key = ?",
+        "UPDATE polybill_inbox SET state = 'applied', dispatch_lease_until = NULL, attempts = attempts + 1, last_error_code = NULL WHERE tenant_id = ? AND connection_id = ? AND environment = ? AND external_delivery_key = ? AND state != 'applied'",
       )
       .bind(
         record.tenantId,
@@ -119,11 +128,12 @@ export class D1WebhookInbox implements WebhookInboxStore {
   async markFailed(record: InboxRecord, errorCode: string, retryable: boolean): Promise<void> {
     await this.#db
       .prepare(
-        "UPDATE polybill_inbox SET state = ?, attempts = attempts + 1, last_error_code = ?, dispatch_lease_until = CASE WHEN ? = 'queue_dispatch_failed' THEN 0 ELSE dispatch_lease_until END WHERE tenant_id = ? AND connection_id = ? AND environment = ? AND external_delivery_key = ? AND state != 'applied'",
+        "UPDATE polybill_inbox SET state = ?, attempts = attempts + 1, last_error_code = ?, dispatch_lease_until = CASE WHEN ? = 'dead_letter' THEN NULL WHEN ? = 'queue_dispatch_failed' THEN 0 ELSE dispatch_lease_until END WHERE tenant_id = ? AND connection_id = ? AND environment = ? AND external_delivery_key = ? AND state != 'applied'",
       )
       .bind(
         retryable ? "retry_wait" : "dead_letter",
         errorCode,
+        retryable ? "retry_wait" : "dead_letter",
         errorCode,
         record.tenantId,
         record.connection.id,

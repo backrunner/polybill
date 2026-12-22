@@ -1,7 +1,10 @@
 import type { ProviderProductSnapshot } from "@polybill/adapter-kit";
 import {
   PolybillError,
+  money,
+  parseCurrency,
   parseId,
+  validateBillingInterval,
   type IdempotencyKey,
   type Price,
   type PriceId,
@@ -90,14 +93,14 @@ export class CatalogService {
 
   async createSku(command: CreateSkuCommand): Promise<Sku> {
     text(command.key, "SKU key");
-    if ((await this.getProduct(command.productId)) === undefined)
-      throw notFound("catalog.sku.create");
     return this.#runtime.mutate({
       operation: "catalog.sku.create",
       key: command.idempotencyKey,
       payload: command,
       decodeReplay: decodeSku,
       execute: async () => {
+        if ((await this.getProduct(command.productId)) === undefined)
+          throw notFound("catalog.sku.create");
         const sku: Sku = {
           id: parseId<"SkuId">(this.#runtime.options.ids.next("sku"), "sku"),
           productId: command.productId,
@@ -119,14 +122,15 @@ export class CatalogService {
   }
 
   async createPrice(command: CreatePriceCommand): Promise<Price> {
-    const sku = await this.getSku(command.skuId);
-    if (sku === undefined) throw notFound("catalog.price.create");
+    validatePriceModel(command.model);
     return this.#runtime.mutate({
       operation: "catalog.price.create",
       key: command.idempotencyKey,
       payload: command,
       decodeReplay: decodePrice,
       execute: async (context) => {
+        const sku = await this.getSku(command.skuId);
+        if (sku === undefined) throw notFound("catalog.price.create");
         await this.#runtime.requireCapability("catalog.price.create", context);
         const port = this.#runtime.options.adapter.catalog?.createPrice;
         if (port === undefined) throw unsupported("catalog.price.create");
@@ -165,8 +169,6 @@ export class CatalogService {
   }
 
   async updateProduct(id: ProductId, command: UpdateProductCommand): Promise<Product> {
-    const current = await this.getProduct(id);
-    if (current === undefined) throw notFound("catalog.product.update");
     if (command.name !== undefined) text(command.name, "product name");
     return this.#runtime.mutate({
       operation: "catalog.product.update",
@@ -174,6 +176,8 @@ export class CatalogService {
       payload: { id, ...command },
       decodeReplay: decodeProduct,
       execute: async (context) => {
+        const current = await this.getProduct(id);
+        if (current === undefined) throw notFound("catalog.product.update");
         await this.#runtime.requireCapability("catalog.product.update", context);
         const port = this.#runtime.options.adapter.catalog?.updateProduct;
         if (port === undefined) throw unsupported("catalog.product.update");
@@ -212,14 +216,14 @@ export class CatalogService {
   }
 
   async archiveProduct(id: ProductId, idempotencyKey: IdempotencyKey): Promise<Product> {
-    const current = await this.getProduct(id);
-    if (current === undefined) throw notFound("catalog.product.archive");
     return this.#runtime.mutate({
       operation: "catalog.product.archive",
       key: idempotencyKey,
       payload: { id },
       decodeReplay: decodeProduct,
       execute: async (context) => {
+        const current = await this.getProduct(id);
+        if (current === undefined) throw notFound("catalog.product.archive");
         await this.#runtime.requireCapability("catalog.product.archive", context);
         const port = this.#runtime.options.adapter.catalog?.archiveProduct;
         if (port === undefined) throw unsupported("catalog.product.archive");
@@ -245,14 +249,14 @@ export class CatalogService {
   }
 
   async archiveSku(id: SkuId, idempotencyKey: IdempotencyKey): Promise<Sku> {
-    const current = await this.getSku(id);
-    if (current === undefined) throw notFound("catalog.sku.archive");
     return this.#runtime.mutate({
       operation: "catalog.sku.archive",
       key: idempotencyKey,
       payload: { id },
       decodeReplay: decodeSku,
       execute: async () => {
+        const current = await this.getSku(id);
+        if (current === undefined) throw notFound("catalog.sku.archive");
         const sku: Sku = { ...current, status: "archived", version: current.version + 1 };
         await this.#runtime.options.store.commitResource({
           ...commitBase(this.#runtime, "sku", id),
@@ -264,14 +268,14 @@ export class CatalogService {
   }
 
   async retirePrice(id: PriceId, idempotencyKey: IdempotencyKey): Promise<Price> {
-    const current = await this.getPrice(id);
-    if (current === undefined) throw notFound("catalog.price.retire");
     return this.#runtime.mutate({
       operation: "catalog.price.retire",
       key: idempotencyKey,
       payload: { id },
       decodeReplay: decodePrice,
       execute: async (context) => {
+        const current = await this.getPrice(id);
+        if (current === undefined) throw notFound("catalog.price.retire");
         await this.#runtime.requireCapability("catalog.price.retire", context);
         const port = this.#runtime.options.adapter.catalog?.retirePrice;
         if (port === undefined) throw unsupported("catalog.price.retire");
@@ -357,6 +361,39 @@ function decodeResource<T>(value: unknown, key: string, name: string): T {
     throw new TypeError(`Stored ${name} replay is invalid`);
   return value as T;
 }
+function validatePriceModel(model: PriceModel): void {
+  switch (model.kind) {
+    case "one_time":
+      money(model.unit.amount, model.unit.currency);
+      return;
+    case "recurring":
+    case "seat":
+      money(model.unit.amount, model.unit.currency);
+      validateBillingInterval(model.interval);
+      return;
+    case "metered":
+      text(model.meterId, "meter ID");
+      validateBillingInterval(model.interval);
+      if (model.tiers.length === 0) throw new TypeError("Metered price requires at least one tier");
+      for (const tier of model.tiers) {
+        money(tier.unit.amount, tier.unit.currency);
+        if (tier.flat !== undefined) money(tier.flat.amount, tier.flat.currency);
+      }
+      return;
+    case "custom":
+      if (model.minimum !== undefined) money(model.minimum.amount, model.minimum.currency);
+      if (model.suggested !== undefined) money(model.suggested.amount, model.suggested.currency);
+      return;
+    case "free":
+      parseCurrency(model.currency);
+      return;
+    default: {
+      const exhaustive: never = model;
+      throw new TypeError(`Unsupported price model kind: ${String(exhaustive)}`);
+    }
+  }
+}
+
 function text(value: string, name: string): void {
   if (value.length < 1 || value.length > 255) throw new TypeError(`Invalid ${name}`);
 }

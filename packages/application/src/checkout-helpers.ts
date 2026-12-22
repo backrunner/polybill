@@ -55,11 +55,20 @@ export function assertCheckoutItems(items: readonly { readonly quantity: number 
 
 export function stableStringify(value: unknown): string {
   if (value === undefined) return "null";
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (value === null) return "null";
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new TypeError("Non-finite numbers cannot be canonicalized");
+    return JSON.stringify(value);
+  }
+  if (typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);
+  if (typeof value !== "object")
+    throw new TypeError(`Unsupported value type in canonical payload: ${typeof value}`);
+  if (value instanceof Date)
+    throw new TypeError("Date instances cannot be canonicalized; pass IsoDateTime strings");
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
-  const entries = Object.entries(value as Readonly<Record<string, unknown>>).sort(([a], [b]) =>
-    a.localeCompare(b),
-  );
+  const entries = Object.entries(value as Readonly<Record<string, unknown>>)
+    .filter(([, item]) => item !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`).join(",")}}`;
 }
 

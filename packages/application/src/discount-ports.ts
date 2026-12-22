@@ -3,6 +3,7 @@ import type {
   DiscountId,
   DiscountRedemptionId,
   ConnectionId,
+  Environment,
   IdempotencyKey,
   IsoDateTime,
   OrderId,
@@ -65,6 +66,7 @@ export interface DiscountRedemptionStore {
   reserveDiscount(input: {
     readonly tenantId: TenantId;
     readonly connectionId: ConnectionId;
+    readonly environment?: Environment;
     readonly reservationId: DiscountRedemptionId;
     readonly discountId: DiscountId;
     readonly idempotencyKey: IdempotencyKey;

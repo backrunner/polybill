@@ -168,18 +168,18 @@ export class D1ApplicationStore implements ApplicationStore {
   }
 
   async getPrice(tenantId: TenantId, priceId: string): Promise<Price | undefined> {
-    const catalog = await this.#db
-      .prepare("SELECT value FROM polybill_catalog_prices WHERE tenant_id = ? AND price_id = ?")
-      .bind(tenantId, priceId)
-      .first<{ value: string }>();
-    if (catalog !== null) return decodePrice(catalog.value);
     const snapshot = await this.#db
       .prepare(
         "SELECT snapshot AS value FROM polybill_snapshots WHERE tenant_id = ? AND aggregate_type = 'price' AND aggregate_id = ?",
       )
       .bind(tenantId, priceId)
       .first<{ value: string }>();
-    return snapshot === null ? undefined : decodePrice(snapshot.value);
+    if (snapshot !== null) return decodePrice(snapshot.value);
+    const catalog = await this.#db
+      .prepare("SELECT value FROM polybill_catalog_prices WHERE tenant_id = ? AND price_id = ?")
+      .bind(tenantId, priceId)
+      .first<{ value: string }>();
+    return catalog === null ? undefined : decodePrice(catalog.value);
   }
 
   createDiscount(
@@ -262,6 +262,31 @@ export class D1ApplicationStore implements ApplicationStore {
 
   async commitResources(commits: readonly ResourceCommit[]): Promise<void> {
     if (commits.length === 0) return;
+    const guarded = commits.filter((commit) => commit.expectedPreviousValue !== undefined);
+    const guardStatement =
+      guarded.length === 0
+        ? []
+        : [
+            this.#db
+              .prepare(
+                `INSERT INTO polybill_snapshots (tenant_id, aggregate_type, aggregate_id, version, observed_at, snapshot)
+                 SELECT NULL, NULL, NULL, NULL, NULL, NULL
+                 WHERE NOT (${guarded
+                   .map(
+                     () =>
+                       "EXISTS (SELECT 1 FROM polybill_snapshots WHERE tenant_id = ? AND aggregate_type = ? AND aggregate_id = ? AND snapshot = ?)",
+                   )
+                   .join(" AND ")})`,
+              )
+              .bind(
+                ...guarded.flatMap((commit) => [
+                  commit.tenantId,
+                  commit.entityType,
+                  commit.entityId,
+                  JSON.stringify(commit.expectedPreviousValue),
+                ]),
+              ),
+          ];
     const statements = commits.flatMap((commit) => [
       ...(commit.externalId === undefined
         ? []
@@ -296,15 +321,34 @@ export class D1ApplicationStore implements ApplicationStore {
         .bind(
           commit.tenantId,
           `${commit.entityType}.commit`,
-          JSON.stringify({ provider: commit.provider, value: commit.evidence ?? null }),
+          JSON.stringify({
+            entityId: commit.entityId,
+            provider: commit.provider,
+            value: commit.evidence ?? null,
+          }),
           commit.occurredAt,
           commit.tenantId,
           `${commit.entityType}.commit`,
-          JSON.stringify({ provider: commit.provider, value: commit.evidence ?? null }),
+          JSON.stringify({
+            entityId: commit.entityId,
+            provider: commit.provider,
+            value: commit.evidence ?? null,
+          }),
           commit.occurredAt,
         ),
     ]);
-    await this.#writes.execute(statements, "resource.commit");
+    try {
+      await this.#writes.execute([...guardStatement, ...statements], "resource.commit");
+    } catch (error) {
+      if (guarded.length > 0 && isSnapshotGuardFailure(error))
+        throw new PolybillError("Canonical resource changed before commit", {
+          code: "conflict",
+          operation: "resource.commit",
+          retryable: true,
+          cause: error,
+        });
+      throw error;
+    }
   }
 
   async listReconciliationTargets(input: {
@@ -428,6 +472,16 @@ export class D1ApplicationStore implements ApplicationStore {
       .run();
     assertOwned(result);
   }
+}
+
+function isSnapshotGuardFailure(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current instanceof Error; depth += 1) {
+    if (/NOT NULL constraint failed:\s*polybill_snapshots\.tenant_id/i.test(current.message))
+      return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
 }
 
 function changes(result: D1Result): number {
