@@ -84,6 +84,27 @@ describe("discount", () => {
         customerRedemptionCount: 0,
       }),
     ).toThrow(/basis points/);
+    expect(() =>
+      quoteDiscount(
+        discount({
+          value: { kind: "fixed", amount: { amount: "-500", currency: "USD" } as never },
+        }),
+        {
+          lines: [line(pro, "1000")],
+          now,
+          redemptionCount: 0,
+          customerRedemptionCount: 0,
+        },
+      ),
+    ).toThrow();
+    expect(() =>
+      quoteDiscount(discount({ value: { kind: "fixed", amount: money("0", "USD") } }), {
+        lines: [line(pro, "1000")],
+        now,
+        redemptionCount: 0,
+        customerRedemptionCount: 0,
+      }),
+    ).toThrow(/positive/);
   });
 });
 

@@ -16,18 +16,19 @@ export async function planMigration(input: MigrationPlanInput): Promise<Migratio
   );
   const items = input.items
     .map((item) => planItem(item, input))
-    .sort((left, right) => left.key.localeCompare(right.key));
+    .sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+  const losses = [...responsibilityLosses, ...items.flatMap((item) => item.losses)];
   return {
     id: input.id,
     tenantId: input.tenantId,
     sourceConnectionId: input.sourceConnectionId,
     targetConnectionId: input.targetConnectionId,
     mode: input.mode,
-    phase: responsibilityLosses.some((loss) => loss.blocking) ? "blocked" : "planned",
+    phase: losses.some((loss) => loss.blocking) ? "blocked" : "planned",
     sourceCapabilitiesHash: await capabilitySnapshotHash(input.sourceCapabilities),
     targetCapabilitiesHash: await capabilitySnapshotHash(input.targetCapabilities),
     items,
-    losses: [...responsibilityLosses, ...items.flatMap((item) => item.losses)],
+    losses,
     createdAt: input.createdAt,
   };
 }
@@ -196,20 +197,26 @@ function stable(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
   return `{${Object.entries(value as Readonly<Record<string, unknown>>)
-    .sort(([left], [right]) => left.localeCompare(right))
+    .filter(([, item]) => item !== undefined)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
     .map(([key, item]) => `${JSON.stringify(key)}:${stable(item)}`)
     .join(",")}}`;
 }
 
-const credentialKey =
-  /^(token|secret|pan|cvc|cvv|bank.?account|wallet.?token|api.?key|signature|license.?key)$/i;
+const credentialPattern =
+  /(?:^|[_-])(?:token|secret|password|passwd|private[_-]?key|pan|cvc|cvv|iban|card[_-]?number|account[_-]?number|routing[_-]?number|bank[_-]?account|api[_-]?key|signature|license[_-]?key)(?:$|[_-])/i;
+
+function isCredentialKey(key: string): boolean {
+  const normalized = key.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+  return credentialPattern.test(normalized);
+}
 
 function sanitizeDesired(
   value: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> {
   return Object.fromEntries(
     Object.entries(value).flatMap(([key, item]) =>
-      credentialKey.test(key) ? [] : [[key, sanitizeValue(item)]],
+      isCredentialKey(key) ? [] : [[key, sanitizeValue(item)]],
     ),
   );
 }

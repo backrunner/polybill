@@ -14,4 +14,5 @@ export * from "./usage-ports.js";
 export * from "./subscription-policy.js";
 export * from "./rsa.js";
 export * from "./signatures.js";
+export * from "./url-safety.js";
 export * from "./web-crypto.js";

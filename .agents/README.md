@@ -1,12 +1,12 @@
 # Polybill 设计文档索引
 
-状态：架构基线，2026-08-25；实现与支付安全复核更新至 2026-09-06。当前 provider adapters 均为 experimental。
+状态：架构基线，2026-08-25；实现与金融级可靠性复核更新至 2026-12-23。当前 provider adapters 均为 experimental。
 
 ## 产品定义
 
 Polybill 是一个 TypeScript billing orchestration library。它用稳定的领域模型管理
 商品、SKU、价格、客户、结账、订单、支付、退款、订阅、授权与兑换，再通过 adapter
-接入 Stripe、Dodo Payments、Polar、Creem、Waffo Pancake、Lemon Squeezy、Paddle
+接入 Stripe、Stripe Managed Payments、FastSpring、Dodo Payments、Polar、Creem、Waffo Pancake、Lemon Squeezy、Paddle
 Billing 和 `x402-paysdk`。
 
 “更换一个配置和凭据即可切换 provider”在以下范围内成立：
@@ -48,6 +48,7 @@ Billing 和 `x402-paysdk`。
 | [REQUIREMENTS.md](./REQUIREMENTS.md) | 功能、非功能需求、范围和验收标准 |
 | [RESEARCH.md](./RESEARCH.md) | 官方资料、provider 能力矩阵、已知限制与待验证项 |
 | [PAYMENT_REVIEW_2026-09-06.md](./PAYMENT_REVIEW_2026-09-06.md) | 支付安全复核、现行官方协议证据与恢复边界 |
+| [PAYMENT_REVIEW_2026-12-23.md](./PAYMENT_REVIEW_2026-12-23.md) | 金融级可靠性深度审计、全链路缺陷修复与依赖安全升级 |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | 分层、调用链、可移植性、最终性与运行时设计 |
 | [MODULES.md](./MODULES.md) | monorepo 包结构、模块职责和依赖规则 |
 | [DATA_MODEL.md](./DATA_MODEL.md) | canonical entities、状态机、表和索引 |
@@ -57,6 +58,7 @@ Billing 和 `x402-paysdk`。
 | [BILLING_WORKFLOWS.md](./BILLING_WORKFLOWS.md) | 异步订阅绑定、延期执行、精确费率与额度账本 |
 | [PROVIDER_API_REVIEW_2026-10-02.md](./PROVIDER_API_REVIEW_2026-10-02.md) | 各家官方 API 与接入文档逐项复核、协议偏差与证据边界 |
 | [PROVIDER_API_REVIEW_2026-11-21.md](./PROVIDER_API_REVIEW_2026-11-21.md) | SDK 与 API 更新、原生额度钱包及独立内容审核 |
+| [PROVIDERS_P1.md](./PROVIDERS_P1.md) | FastSpring 和 Stripe Managed Payments 能力边界与验证 |
 | [WEBHOOKS.md](./WEBHOOKS.md) | 统一入口、签名、inbox、事件归一化和对账 |
 | [MIGRATION.md](./MIGRATION.md) | 已有系统接入、provider 切换、双跑和回滚 |
 | [MIGRATION_GUIDE.md](./MIGRATION_GUIDE.md) | 现有系统的非侵入接入步骤和 cutback 操作 |

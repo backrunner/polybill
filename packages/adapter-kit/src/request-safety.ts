@@ -6,14 +6,20 @@ export async function providerIdempotencyKey(
   method: string,
   path: string,
 ): Promise<string | undefined> {
-  if (context.idempotencyKey === undefined || method === "GET") return undefined;
+  const normalizedMethod = method.toUpperCase();
+  if (
+    context.idempotencyKey === undefined ||
+    normalizedMethod === "GET" ||
+    normalizedMethod === "HEAD"
+  )
+    return undefined;
   const source = JSON.stringify([
     "polybill:v1",
     context.tenantId,
     context.connection.id,
     context.connection.environment,
     context.connection.provider,
-    method,
+    normalizedMethod,
     path,
     context.idempotencyKey,
   ]);
@@ -26,6 +32,13 @@ export function providerIntegerAmount(
   maximum = Number.MAX_SAFE_INTEGER,
   minimum = 0,
 ): number {
+  if (
+    !Number.isSafeInteger(maximum) ||
+    !Number.isSafeInteger(minimum) ||
+    minimum < 0 ||
+    maximum < minimum
+  )
+    throw new RangeError("Provider integer amount bounds must be safe non-negative integers");
   if (
     !/^(0|[1-9][0-9]*)$/.test(amount) ||
     BigInt(amount) > BigInt(maximum) ||

@@ -8,17 +8,6 @@ import {
   type WebhookQueue,
 } from "./ports.js";
 
-const ALLOWED = new Set([
-  "stripe",
-  "dodo",
-  "polar",
-  "creem",
-  "waffo",
-  "lemon-squeezy",
-  "paddle",
-  "x402",
-]);
-
 export interface WebhookHandlerOptions {
   readonly resolver: WebhookConnectionResolver;
   readonly adapters: ReadonlyMap<string, ProviderAdapter>;
@@ -42,7 +31,8 @@ export function createWebhookHandler(
       );
       const providerSlug = route?.[1];
       const connectionId = route?.[2];
-      if (providerSlug === undefined || !ALLOWED.has(providerSlug))
+      const expectedProvider = providerSlug === undefined ? undefined : providerName(providerSlug);
+      if (providerSlug === undefined || expectedProvider === undefined)
         return response({ code: "provider_not_found" }, 404);
       if (
         (request.headers.get("content-type") ?? "").split(";")[0]?.trim().toLowerCase() !==
@@ -57,9 +47,7 @@ export function createWebhookHandler(
         headers: request.headers,
       });
       if (resolved === undefined) return response({ code: "connection_ambiguous" }, 400);
-      const expectedProvider = providerName(providerSlug);
       if (
-        expectedProvider === undefined ||
         adapter.descriptor.name !== expectedProvider ||
         resolved.connection.provider !== expectedProvider ||
         resolved.connection.tenantId !== resolved.tenantId ||
@@ -107,10 +95,14 @@ export function createWebhookHandler(
         return new Response(null, { status: claim === "duplicate_processing" ? 202 : 204 });
       try {
         await options.queue.send(record);
-        await options.inbox.markQueued(record);
       } catch {
         await options.inbox.markFailed(record, "queue_dispatch_failed", true);
         return response({ code: "webhook_unavailable" }, 503);
+      }
+      try {
+        await options.inbox.markQueued(record);
+      } catch {
+        // Message is already enqueued; markApplied clears the dispatch lease on delivery.
       }
       return new Response(null, { status: 202 });
     } catch {

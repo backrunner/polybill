@@ -1,6 +1,9 @@
 import {
   PolybillError,
+  money,
   parseId,
+  parseIdempotencyKey,
+  parseIsoDateTime,
   type Clock,
   type IsoDateTime,
   type Money,
@@ -46,20 +49,51 @@ export class VoucherService {
     readonly codes: readonly string[];
     readonly replayed: boolean;
   }> {
+    try {
+      parseIdempotencyKey(command.issuanceKey);
+    } catch {
+      throw invalid("Invalid issuance key", "voucher.create_batch");
+    }
     integer(command.quantity, "quantity", 100_000);
     integer(command.maxUses, "max uses", 1_000_000);
-    if (
-      command.benefit.kind === "entitlement" &&
-      (await this.#options.store.getEntitlementPolicy(
-        command.tenantId,
-        command.benefit.policyId,
-      )) === undefined
-    )
-      throw new PolybillError("Entitlement policy was not found", {
-        code: "not_found",
-        operation: "voucher.create_batch",
-        retryable: false,
-      });
+    let expiresAt: IsoDateTime | undefined;
+    if (command.expiresAt !== undefined) {
+      try {
+        expiresAt = parseIsoDateTime(command.expiresAt);
+      } catch {
+        throw invalid("Invalid voucher expiry", "voucher.create_batch");
+      }
+    }
+    let validatedBenefit: VoucherBenefit;
+    if (command.benefit.kind === "entitlement") {
+      if (
+        (await this.#options.store.getEntitlementPolicy(
+          command.tenantId,
+          command.benefit.policyId,
+        )) === undefined
+      )
+        throw new PolybillError("Entitlement policy was not found", {
+          code: "not_found",
+          operation: "voucher.create_batch",
+          retryable: false,
+        });
+      validatedBenefit = command.benefit;
+    } else if (command.benefit.kind === "credit") {
+      let initialValue: Money;
+      try {
+        initialValue = money(
+          command.benefit.initialValue.amount,
+          command.benefit.initialValue.currency,
+        );
+      } catch {
+        throw invalid("Invalid credit voucher initial value", "voucher.create_batch");
+      }
+      if (BigInt(initialValue.amount) <= 0n)
+        throw invalid("Credit voucher initial value must be positive", "voucher.create_batch");
+      validatedBenefit = { kind: "credit", initialValue };
+    } else {
+      throw invalid("Invalid voucher benefit", "voucher.create_batch");
+    }
     const prefix = command.prefix.toUpperCase();
     if (!/^[A-Z][A-Z0-9]{1,7}$/.test(prefix))
       throw invalid("Voucher prefix must be 2-8 uppercase characters", "voucher.create_batch");
@@ -68,8 +102,8 @@ export class VoucherService {
         prefix,
         command.quantity,
         command.maxUses,
-        command.benefit,
-        command.expiresAt ?? null,
+        validatedBenefit,
+        expiresAt ?? null,
       ]),
     );
     const batch: VoucherBatch = {
@@ -78,9 +112,9 @@ export class VoucherService {
       prefix,
       quantity: command.quantity,
       maxUses: command.maxUses,
-      benefit: command.benefit,
+      benefit: validatedBenefit,
       createdAt: this.#options.clock.now(),
-      ...(command.expiresAt === undefined ? {} : { expiresAt: command.expiresAt }),
+      ...(expiresAt === undefined ? {} : { expiresAt }),
     };
     const issued: { record: VoucherRecord; code: string }[] = [];
     for (let index = 0; index < command.quantity; index += 1) {
@@ -97,10 +131,10 @@ export class VoucherService {
           encryptedValue: await this.#options.crypto.encrypt(code, aad(command.tenantId, id)),
           status: "active",
           remainingUses: command.maxUses,
-          ...(command.benefit.kind === "credit"
-            ? { remainingValue: command.benefit.initialValue }
+          ...(validatedBenefit.kind === "credit"
+            ? { remainingValue: validatedBenefit.initialValue }
             : {}),
-          ...(command.expiresAt === undefined ? {} : { expiresAt: command.expiresAt }),
+          ...(expiresAt === undefined ? {} : { expiresAt }),
         },
       });
     }
@@ -150,17 +184,39 @@ export class VoucherService {
     readonly redemption: VoucherRedemption;
     readonly entitlementGrant?: EntitlementGrant;
   }> {
-    if (input.idempotencyKey.length < 8 || input.idempotencyKey.length > 255)
+    try {
+      parseIdempotencyKey(input.idempotencyKey);
+    } catch {
       throw invalid("Invalid idempotency key", "voucher.redeem");
-    const prefix = input.code.split("-")[0]?.toUpperCase();
-    if (prefix === undefined) throw invalid("Invalid voucher code", "voucher.redeem");
-    const normalized = await normalizeSecret(input.code, prefix, this.#options.crypto);
+    }
+    if (input.beneficiaryRef.trim().length < 1 || input.beneficiaryRef.length > 255)
+      throw invalid("Invalid beneficiary reference", "voucher.redeem");
+    let validatedValue: Money | undefined;
+    if (input.value !== undefined) {
+      try {
+        validatedValue = money(input.value.amount, input.value.currency);
+      } catch {
+        throw invalid("Invalid redemption amount", "voucher.redeem");
+      }
+      if (BigInt(validatedValue.amount) <= 0n)
+        throw invalid("Redemption amount must be positive", "voucher.redeem");
+    }
+    const compact = input.code.replaceAll("-", "").trim().toUpperCase();
+    const prefix = compact.length > 36 ? compact.slice(0, -36) : "";
+    if (!/^[A-Z][A-Z0-9]{1,7}$/.test(prefix))
+      throw invalid("Invalid voucher code", "voucher.redeem");
+    let normalized: string;
+    try {
+      normalized = await normalizeSecret(input.code, prefix, this.#options.crypto);
+    } catch {
+      throw invalid("Invalid voucher code", "voucher.redeem");
+    }
     const redemption: Omit<VoucherRedemption, "voucherId"> = {
       id: parseId<"RedemptionId">(this.#options.ids.next("red"), "red"),
       tenantId: input.tenantId,
       idempotencyKey: input.idempotencyKey,
       beneficiaryRef: input.beneficiaryRef,
-      ...(input.value === undefined ? {} : { value: input.value }),
+      ...(validatedValue === undefined ? {} : { value: validatedValue }),
       redeemedAt: this.#options.clock.now(),
     };
     const result = await this.#options.store.redeemVoucher({

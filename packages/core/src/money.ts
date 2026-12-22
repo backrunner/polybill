@@ -52,29 +52,35 @@ export function money(amount: string, currency: string): Money {
 }
 
 export function addMoney(left: Money, right: Money): Money {
-  assertSameCurrency(left, right);
-  return money((BigInt(left.amount) + BigInt(right.amount)).toString(), left.currency);
+  const a = parseMoney(left);
+  const b = parseMoney(right);
+  assertSameCurrency(a, b);
+  return money((BigInt(a.amount) + BigInt(b.amount)).toString(), a.currency);
 }
 
 export function subtractMoney(left: Money, right: Money): Money {
-  assertSameCurrency(left, right);
-  const result = BigInt(left.amount) - BigInt(right.amount);
+  const a = parseMoney(left);
+  const b = parseMoney(right);
+  assertSameCurrency(a, b);
+  const result = BigInt(a.amount) - BigInt(b.amount);
   if (result < 0n) throw new RangeError("Money subtraction cannot produce a negative amount");
-  return money(result.toString(), left.currency);
+  return money(result.toString(), a.currency);
 }
 
 export function multiplyMoney(value: Money, quantity: number): Money {
+  const parsed = parseMoney(value);
   if (!Number.isSafeInteger(quantity) || quantity < 0) {
     throw new RangeError("Quantity must be a non-negative safe integer");
   }
-  return money((BigInt(value.amount) * BigInt(quantity)).toString(), value.currency);
+  return money((BigInt(parsed.amount) * BigInt(quantity)).toString(), parsed.currency);
 }
 
 export function percentageOf(value: Money, basisPoints: number, mode: RoundingMode): Money {
+  const parsed = parseMoney(value);
   if (!Number.isSafeInteger(basisPoints) || basisPoints < 0 || basisPoints > 10_000) {
     throw new RangeError("Basis points must be an integer between 0 and 10000");
   }
-  const numerator = BigInt(value.amount) * BigInt(basisPoints);
+  const numerator = BigInt(parsed.amount) * BigInt(basisPoints);
   const denominator = 10_000n;
   const quotient = numerator / denominator;
   const remainder = numerator % denominator;
@@ -84,14 +90,20 @@ export function percentageOf(value: Money, basisPoints: number, mode: RoundingMo
       : mode === "up" || (mode === "half_up" && remainder * 2n >= denominator)
         ? 1n
         : 0n;
-  return money((quotient + increment).toString(), value.currency);
+  return money((quotient + increment).toString(), parsed.currency);
 }
 
 export function compareMoney(left: Money, right: Money): -1 | 0 | 1 {
-  assertSameCurrency(left, right);
-  const a = BigInt(left.amount);
-  const b = BigInt(right.amount);
-  return a < b ? -1 : a > b ? 1 : 0;
+  const a = parseMoney(left);
+  const b = parseMoney(right);
+  assertSameCurrency(a, b);
+  const x = BigInt(a.amount);
+  const y = BigInt(b.amount);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+function parseMoney(value: Money): Money {
+  return money(value.amount, value.currency);
 }
 
 function assertSameCurrency(left: Money, right: Money): void {

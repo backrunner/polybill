@@ -212,6 +212,7 @@ export interface RefundProvider {
     input: {
       readonly externalPaymentId: string;
       readonly amount?: Money;
+      readonly expectedAmount?: Money;
       readonly reason?: string;
       readonly metadata: Readonly<Record<string, string>>;
     },

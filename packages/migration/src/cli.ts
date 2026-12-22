@@ -70,7 +70,10 @@ export function parseMigrationCli(argv: readonly string[]): MigrationCliCommand 
 
 function requireConfirmation(command: MigrationCliCommand): void {
   if (
-    (command.action === "apply" || command.action === "cutover" || command.action === "cutback") &&
+    (command.action === "apply" ||
+      command.action === "resume" ||
+      command.action === "cutover" ||
+      command.action === "cutback") &&
     !command.confirmed
   )
     throw new TypeError(`${command.action} requires --yes`);

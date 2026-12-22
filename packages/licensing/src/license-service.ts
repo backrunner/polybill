@@ -1,6 +1,8 @@
 import {
   PolybillError,
   parseId,
+  parseIdempotencyKey,
+  parseIsoDateTime,
   type Clock,
   type CustomerId,
   type EntitlementGrantId,
@@ -41,15 +43,26 @@ export class LicenseService {
   }> {
     if (!Number.isSafeInteger(command.activationLimit) || command.activationLimit < 1)
       throw invalid("Activation limit must be a positive safe integer", "license.issue");
-    if (command.issuanceKey.length < 8 || command.issuanceKey.length > 255)
+    try {
+      parseIdempotencyKey(command.issuanceKey);
+    } catch {
       throw invalid("Invalid issuance key", "license.issue");
+    }
+    let expiresAt: IsoDateTime | undefined;
+    if (command.expiresAt !== undefined) {
+      try {
+        expiresAt = parseIsoDateTime(command.expiresAt);
+      } catch {
+        throw invalid("Invalid license expiry", "license.issue");
+      }
+    }
     await this.#requireActiveGrant(command.tenantId, command.grantId, "license.issue");
     const payloadHash = await this.#options.crypto.hash(
       JSON.stringify([
         command.grantId,
         command.activationLimit,
         command.ownerRef ?? null,
-        command.expiresAt ?? null,
+        expiresAt ?? null,
       ]),
     );
     const id = parseId<"LicenseId">(this.#options.ids.next("lic"), "lic");
@@ -62,7 +75,7 @@ export class LicenseService {
       encryptedValue: await this.#options.crypto.encrypt(key, aad(command.tenantId, id)),
       status: "active",
       activationLimit: command.activationLimit,
-      ...(command.expiresAt === undefined ? {} : { expiresAt: command.expiresAt }),
+      ...(expiresAt === undefined ? {} : { expiresAt }),
       ...(command.ownerRef === undefined ? {} : { ownerRef: command.ownerRef }),
       grantId: command.grantId,
       issuedAt: this.#options.clock.now(),
@@ -97,7 +110,12 @@ export class LicenseService {
   }): Promise<LicenseInstance> {
     text(input.instanceRef, "instance reference");
     text(input.deviceFingerprint, "device fingerprint");
-    const normalized = await normalizeSecret(input.key, "PB1", this.#options.crypto);
+    let normalized: string;
+    try {
+      normalized = await normalizeSecret(input.key, "PB1", this.#options.crypto);
+    } catch {
+      throw invalid("Invalid license key", "license.activate");
+    }
     const digest = await this.#options.crypto.digest(normalized);
     const license = await this.#options.store.findLicense(input.tenantId, digest);
     if (license === undefined)
@@ -133,7 +151,12 @@ export class LicenseService {
     readonly tenantId: TenantId;
     readonly key: string;
   }): Promise<LicenseRecord | undefined> {
-    const normalized = await normalizeSecret(input.key, "PB1", this.#options.crypto);
+    let normalized: string;
+    try {
+      normalized = await normalizeSecret(input.key, "PB1", this.#options.crypto);
+    } catch {
+      return undefined;
+    }
     const found = await this.#options.store.findLicense(
       input.tenantId,
       await this.#options.crypto.digest(normalized),

@@ -147,15 +147,19 @@ pending -> requires_action -> processing -> succeeded
 ```
 
 `succeeded`、`failed`、`canceled` 对一次 provider attempt 是终态；新重试创建新的 attempt，
-不是逆转旧 attempt。Payment 保存 amount authorized/captured/refunded、evidence 和 risk flags。
-数字资产 Payment 还保存原 Order `Money`、`SettlementQuote`、实际 `AssetAmount` 和 receipt tuple，
-使对账能够同时发现计价错误和链上少付/错资产。
+不是逆转旧 attempt。Payment 保存 amount authorized/captured/refunded、可选的
+`pendingRefundAmount`（用于预留尚在 `pending` 状态的退款额度，缺省视为 0）、evidence 和
+risk flags。数字资产 Payment 还保存原 Order `Money`、`SettlementQuote`、实际 `AssetAmount` 和
+receipt tuple，使对账能够同时发现计价错误和链上少付/错资产。
 
 ### Refund
 
 状态：`pending | requires_action | succeeded | failed | canceled`。每笔 refund 有独立 ID 和
-idempotency key。Order 的 refunded amount 是 refund ledger 聚合结果，不能由 webhook payload
-直接覆盖。
+idempotency key。发起退款要求 canonical Payment 处于 `succeeded` 状态，且可用剩余额度为
+`amount - refundedAmount - pendingRefundAmount`；`pending` 退款计入 `pendingRefundAmount`，
+防止并发或连续退款超出已收款金额。若 `succeeded` 退款在刷新后转为 `failed` 或 `canceled` 且
+`refundedAmount` 归零，`Order.paymentStatus` 回退为 `paid`。Order 的 refunded amount 是
+refund ledger 聚合结果，不能由 webhook payload 直接覆盖。
 
 ### Dispute
 
@@ -181,7 +185,8 @@ amount 和 connection-scoped external discount ID；adapter 的 response/read-ba
 实际 total，application 在提交前逐 currency/minor-unit 比较。
 
 reservation 以 `(tenant, connection, checkout idempotency key)` 唯一，状态为
-`reserved | finalized | released`。`reserved` 与 `finalized` 都占用全局/beneficiary 次数，`released`
+`reserved | finalized | released`。`reserved` 与 `finalized` 都占用同一 `(tenant, environment,
+discount)` 作用域内的全局/beneficiary 次数，`test` 与 `live` 的折扣额度互相隔离，`released`
 不占用。相同 key/payload 可重放，released reservation 可由同一明确失败的 checkout retry 重新预占；
 不同 payload 必须冲突。checkout/order/payment snapshot 的提交与 reservation finalize 必须由 store
 在同一个原子操作完成，避免远端成功后的进程崩溃留下已扣次数但没有 canonical Order。
@@ -358,20 +363,25 @@ in [BILLING_WORKFLOWS.md](./BILLING_WORKFLOWS.md).
 
 官方 store 至少实现以下逻辑表：
 
+Migration `0013_financial_hardening.sql` upgrades `polybill_outbox` to
+`PRIMARY KEY (tenant_id, event_id, destination)` with a tenant-scoped dispatch index and adds
+`environment` to `polybill_discount_redemptions` (backfilled from `polybill_connections`) so `test`
+and `live` discount quotas remain isolated.
+
 | Table | Purpose | Critical key |
 | --- | --- | --- |
 | `polybill_connections` | provider/environment/account metadata | tenant + connection |
 | `polybill_mappings` | canonical/external ID map | connection + type + IDs |
 | `polybill_idempotency` | command claim and saved result | connection + operation + key |
 | `polybill_inbox` | verified raw event receipt | connection + external delivery key |
-| `polybill_outbox` | canonical/application event delivery | event ID + destination |
+| `polybill_outbox` | canonical/application event delivery | tenant + event ID + destination |
 | `polybill_snapshots` | latest canonical aggregate projection | type + canonical ID |
 | `polybill_catalog_*` | optional Product/SKU/Price source | stable IDs + versions |
 | `polybill_entitlement_*` | policy、grants and transition ledger | policy + source + idempotency key |
 | `polybill_licenses` | key digest and state | tenant + digest |
 | `polybill_license_instances` | activations | license + instance ID |
 | `polybill_voucher_*` | batches, code digest, redemptions | tenant + digest |
-| `polybill_discount_redemptions` | checkout reservation/finalization ledger | tenant + idempotency key |
+| `polybill_discount_redemptions` | checkout reservation/finalization ledger | tenant + env + idempotency key |
 | `polybill_migration_*` | plans, items, checkpoints | migration + item key |
 | `polybill_reconciliation_checkpoints` | authoritative refresh cursor | connection + stream |
 | `polybill_audit` | immutable state/command evidence | tenant + sequence |

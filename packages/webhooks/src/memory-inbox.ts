@@ -28,7 +28,7 @@ export class MemoryWebhookInbox implements WebhookInboxStore, WebhookQueue {
         original.every((byte, index) => byte === record.verified.rawBody[index]);
       if (
         sameBody &&
-        existing.state !== "applied" &&
+        (existing.state === "processing" || existing.state === "retry_wait") &&
         existing.dispatchLeaseUntil !== undefined &&
         existing.dispatchLeaseUntil <= Date.parse(record.receivedAt)
       ) {
@@ -58,7 +58,9 @@ export class MemoryWebhookInbox implements WebhookInboxStore, WebhookQueue {
 
   async markApplied(record: InboxRecord, events: readonly CanonicalBillingEvent[]): Promise<void> {
     const existing = this.#require(record);
+    if (existing.state === "applied") return;
     existing.state = "applied";
+    existing.dispatchLeaseUntil = undefined;
     existing.attempts += 1;
     existing.events = globalThis.structuredClone(events);
   }
@@ -67,7 +69,8 @@ export class MemoryWebhookInbox implements WebhookInboxStore, WebhookQueue {
     const existing = this.#require(record);
     if (existing.state === "applied") return;
     existing.state = retryable ? "retry_wait" : "dead_letter";
-    if (errorCode === "queue_dispatch_failed") existing.dispatchLeaseUntil = 0;
+    if (!retryable) existing.dispatchLeaseUntil = undefined;
+    else if (errorCode === "queue_dispatch_failed") existing.dispatchLeaseUntil = 0;
     existing.attempts += 1;
     existing.errorCode = errorCode;
   }

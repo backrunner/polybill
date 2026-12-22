@@ -1,4 +1,5 @@
 import { PolybillError, type Clock, type IsoDateTime, type ProviderName } from "@polybill/core";
+import { assertSafeRequestUrl } from "./url-safety.js";
 
 export interface HttpTransportOptions {
   readonly fetch: typeof globalThis.fetch;
@@ -6,6 +7,7 @@ export interface HttpTransportOptions {
   readonly maxResponseBytes?: number;
   readonly deadline?: IsoDateTime;
   readonly clock?: Clock;
+  readonly allowInsecureLoopback?: boolean;
 }
 
 export interface HttpRequest {
@@ -35,6 +37,7 @@ export function createHttpTransport(options: HttpTransportOptions): HttpTranspor
   if (!Number.isSafeInteger(limit) || limit < 1) throw new RangeError("Invalid response limit");
   return {
     async send(request) {
+      assertSafeRequestUrl(request.url, options.provider, options.allowInsecureLoopback === true);
       const timeout =
         options.deadline === undefined
           ? 10_000
@@ -53,21 +56,21 @@ export function createHttpTransport(options: HttpTransportOptions): HttpTranspor
         timer = globalThis.setTimeout(onAbort, Math.min(timeout, 2_147_483_647));
         request.signal?.addEventListener("abort", onAbort, { once: true });
       });
+      void aborted.catch(() => undefined);
       try {
-        const response = await Promise.race([
-          options
-            .fetch(request.url, {
-              method: request.method,
-              redirect: "error",
-              ...(request.headers === undefined ? {} : { headers: request.headers }),
-              ...(request.body === undefined ? {} : { body: request.body }),
-              signal: controller.signal,
-            })
-            .catch(() => {
-              throw unavailable(options.provider);
-            }),
-          aborted,
-        ]);
+        const fetchPromise = options
+          .fetch(request.url, {
+            method: request.method,
+            redirect: "error",
+            ...(request.headers === undefined ? {} : { headers: request.headers }),
+            ...(request.body === undefined ? {} : { body: request.body }),
+            signal: controller.signal,
+          })
+          .catch(() => {
+            throw unavailable(options.provider);
+          });
+        void fetchPromise.catch(() => undefined);
+        const response = await Promise.race([fetchPromise, aborted]);
         if (response.status >= 300 && response.status < 400) {
           void response.body?.cancel().catch(() => undefined);
           throw new PolybillError("Provider redirects are not accepted", {
@@ -77,10 +80,9 @@ export function createHttpTransport(options: HttpTransportOptions): HttpTranspor
             retryable: false,
           });
         }
-        const body = await Promise.race([
-          readBounded(response, limit, options.provider, controller.signal),
-          aborted,
-        ]);
+        const readPromise = readBounded(response, limit, options.provider, controller.signal);
+        void readPromise.catch(() => undefined);
+        const body = await Promise.race([readPromise, aborted]);
         return {
           status: response.status,
           headers: response.headers,

@@ -31,7 +31,7 @@ export async function verifyRsaSha256(
       ["verify"],
     );
     assertStrongRsa(key);
-    return globalThis.crypto.subtle.verify(
+    return await globalThis.crypto.subtle.verify(
       RSA_ALGORITHM.name,
       key,
       copy(decodeBase64(signature)),

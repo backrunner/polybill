@@ -62,6 +62,12 @@ export class MigrationRunner {
     }
     await this.#assertPlanCapabilities(plan);
     await this.#options.store.savePlan({ ...plan, phase: "applying" });
+    const existingResults = await this.#options.store.listResults(plan.id);
+    const completedKeys = new Set(
+      existingResults
+        .filter((result) => result.status !== "failed")
+        .map((result) => result.itemKey),
+    );
     let completedThisRun = 0;
     for (const [sequence, item] of ordered(plan).entries()) {
       if (
@@ -69,12 +75,18 @@ export class MigrationRunner {
         completedThisRun >= this.#options.stopAfterItems
       )
         break;
+      if (!item.dependsOn.every((dep) => completedKeys.has(dep))) continue;
       const claim = await this.#options.store.claimItem(plan.id, item.key);
+      if (claim.kind === "completed") {
+        completedKeys.add(item.key);
+        continue;
+      }
       if (claim.kind !== "claimed") continue;
       try {
         const result = await this.#applyItem(plan, item);
         await this.#options.store.completeItem(plan.id, claim.leaseToken, result);
         await this.#options.store.saveCheckpoint(plan.id, "items", item.key, sequence + 1);
+        completedKeys.add(item.key);
         completedThisRun += 1;
       } catch (error) {
         await this.#options.store.failItem(
@@ -92,8 +104,9 @@ export class MigrationRunner {
       }
     }
     const results = await this.#options.store.listResults(plan.id);
-    const phase: MigrationPlan["phase"] =
-      results.length === plan.items.length ? "verifying" : "applying";
+    const allSucceeded =
+      results.length === plan.items.length && results.every((result) => result.status !== "failed");
+    const phase: MigrationPlan["phase"] = allSucceeded ? "verifying" : "applying";
     const nextPlan = { ...plan, phase };
     await this.#options.store.savePlan(nextPlan);
     const output = report(nextPlan, phase, results);
@@ -108,12 +121,7 @@ export class MigrationRunner {
     const byKey = new Map(results.map((result) => [result.itemKey, result]));
     const verifications = await Promise.all(
       ordered(plan).map((item) => {
-        if (
-          item.action === "keep_source_pinned" ||
-          item.action === "request_reauthorization" ||
-          item.action === "provider_assisted" ||
-          item.action === "manual_review"
-        )
+        if (isManualAction(item.action))
           return Promise.resolve({
             itemKey: item.key,
             status: "manual" as const,
@@ -123,11 +131,16 @@ export class MigrationRunner {
       }),
     );
     // Manual reauthorization/provider-assisted work is an approved migration outcome;
-    // only unresolved target differences or missing objects block cutover.
+    // only unresolved target differences, failed/unapplied items, or blocking losses block cutover.
+    const allApplied =
+      results.length === plan.items.length && results.every((result) => result.status !== "failed");
     const ready =
+      allApplied &&
       verifications.every(
         (verification) => verification.status === "matched" || verification.status === "manual",
-      ) && !plan.losses.some((loss) => loss.blocking);
+      ) &&
+      plan.phase !== "blocked" &&
+      !plan.losses.some((loss) => loss.blocking);
     const phase: MigrationPlan["phase"] = ready ? "ready" : "verifying";
     const nextPlan = { ...plan, phase };
     await this.#options.store.savePlan(nextPlan);
@@ -136,11 +149,13 @@ export class MigrationRunner {
   }
 
   async cutover(plan: MigrationPlan): Promise<void> {
-    await this.#assertPlanCapabilities(plan);
     const saved = await this.#options.store.getPlan(plan.id);
     if (saved?.phase !== "ready")
       throw new Error("Migration plan must pass verification before cutover");
-    await this.#options.store.setRouting(plan.mode, plan.id);
+    if (saved.mode !== plan.mode)
+      throw new Error("Migration plan mode does not match the verified saved plan");
+    await this.#assertPlanCapabilities(saved);
+    await this.#options.store.setRouting(saved.mode, saved.id);
   }
 
   async cutback(plan: MigrationPlan, mode: "observe_only" | "shadow_read"): Promise<void> {
@@ -212,6 +227,15 @@ function ordered(plan: MigrationPlan): readonly MigrationPlanItem[] {
   return output;
 }
 
+function isManualAction(action: MigrationPlanItem["action"]): boolean {
+  return (
+    action === "keep_source_pinned" ||
+    action === "request_reauthorization" ||
+    action === "provider_assisted" ||
+    action === "manual_review"
+  );
+}
+
 function report(
   plan: MigrationPlan,
   phase: MigrationReport["phase"],
@@ -232,7 +256,10 @@ function report(
     phase,
     total: plan.items.length,
     scanned: results.length,
-    manual: verifications.filter((verification) => verification.status === "manual").length,
+    manual:
+      verifications.length > 0
+        ? verifications.filter((verification) => verification.status === "manual").length
+        : plan.items.filter((item) => isManualAction(item.action)).length,
     totals,
     results,
     verifications,

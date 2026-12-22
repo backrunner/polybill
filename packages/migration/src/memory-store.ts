@@ -34,7 +34,7 @@ export class MemoryMigrationStore implements MigrationStore {
     return cloned(this.#plans.get(planId));
   }
   async claimItem(planId: string, itemKey: string): Promise<MigrationItemClaim> {
-    const key = `${planId}:${itemKey}`;
+    const key = itemKeyOf(planId, itemKey);
     const existing = this.#states.get(key);
     if (existing?.state === "completed") return { kind: "completed" };
     if (
@@ -49,6 +49,7 @@ export class MemoryMigrationStore implements MigrationStore {
       leaseToken,
       leaseExpiresAt: this.#now() + this.#leaseMs,
     });
+    this.#results.delete(key);
     return { kind: "claimed", leaseToken };
   }
   async completeItem(
@@ -56,7 +57,7 @@ export class MemoryMigrationStore implements MigrationStore {
     leaseToken: string,
     result: MigrationItemResult,
   ): Promise<void> {
-    const key = `${planId}:${result.itemKey}`;
+    const key = itemKeyOf(planId, result.itemKey);
     this.#assertLease(key, leaseToken);
     this.#states.set(key, { state: "completed" });
     this.#results.set(key, clone(result));
@@ -67,16 +68,19 @@ export class MemoryMigrationStore implements MigrationStore {
     leaseToken: string,
     errorCode: string,
   ): Promise<void> {
-    const key = `${planId}:${itemKey}`;
+    const key = itemKeyOf(planId, itemKey);
     this.#assertLease(key, leaseToken);
     this.#states.set(key, { state: "failed" });
     this.#results.set(key, { itemKey, status: "failed", errorCode });
   }
   async listResults(planId: string): Promise<readonly MigrationItemResult[]> {
+    const prefix = `${JSON.stringify([planId]).slice(0, -1)},`;
     return [...this.#results.entries()]
-      .filter(([key]) => key.startsWith(`${planId}:`))
+      .filter(([key]) => key.startsWith(prefix))
       .map(([, value]) => clone(value))
-      .sort((left, right) => left.itemKey.localeCompare(right.itemKey));
+      .sort((left, right) =>
+        left.itemKey < right.itemKey ? -1 : left.itemKey > right.itemKey ? 1 : 0,
+      );
   }
   async saveReport(report: MigrationReport): Promise<void> {
     this.#reports.set(report.planId, clone(report));
@@ -90,13 +94,16 @@ export class MemoryMigrationStore implements MigrationStore {
     cursor: string | undefined,
     sequence: number,
   ): Promise<void> {
-    this.#checkpoints.set(`${planId}:${stream}`, {
-      ...(cursor === undefined ? {} : { cursor }),
-      sequence,
-    });
+    const key = itemKeyOf(planId, stream);
+    const current = this.#checkpoints.get(key);
+    if (current === undefined || sequence >= current.sequence)
+      this.#checkpoints.set(key, {
+        ...(cursor === undefined ? {} : { cursor }),
+        sequence,
+      });
   }
   async getCheckpoint(planId: string, stream: string) {
-    return cloned(this.#checkpoints.get(`${planId}:${stream}`));
+    return cloned(this.#checkpoints.get(itemKeyOf(planId, stream)));
   }
   async setRouting(mode: AdoptionMode, planId: string): Promise<void> {
     this.#routing = { mode, planId };
@@ -110,6 +117,10 @@ export class MemoryMigrationStore implements MigrationStore {
     if (state?.state !== "processing" || state.leaseToken !== leaseToken)
       throw new Error("Migration item lease is not owned by this runner");
   }
+}
+
+function itemKeyOf(planId: string, key: string): string {
+  return JSON.stringify([planId, key]);
 }
 
 function clone<T>(value: T): T {

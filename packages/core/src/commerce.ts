@@ -82,6 +82,7 @@ export interface Payment {
   readonly status: PaymentStatus;
   readonly amount: Money;
   readonly refundedAmount: Money;
+  readonly pendingRefundAmount?: Money;
   readonly settlementQuoteId?: SettlementQuoteId;
   readonly settledAssetAmount?: AssetAmount;
   readonly evidence: readonly PaymentEvidence[];

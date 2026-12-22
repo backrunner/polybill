@@ -125,8 +125,11 @@ export function validateDiscount(discount: Discount): void {
       discount.value.basisPoints > 10_000
     )
       throw new RangeError("Discount basis points must be an integer between 1 and 10000");
-  } else if (discount.value.amount.amount === "0") {
-    throw new RangeError("Fixed discount amount must be positive");
+  } else if (discount.value.kind === "fixed") {
+    const fixed = money(discount.value.amount.amount, discount.value.amount.currency);
+    if (BigInt(fixed.amount) <= 0n) throw new RangeError("Fixed discount amount must be positive");
+  } else {
+    throw new TypeError("Discount value kind is invalid");
   }
   optionalCount(discount.maxRedemptions, "maximum redemptions");
   optionalCount(discount.maxRedemptionsPerCustomer, "customer maximum redemptions");

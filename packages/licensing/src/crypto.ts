@@ -14,9 +14,15 @@ export function createWebSecretCrypto(options: WebSecretCryptoOptions): SecretCr
     throw new TypeError("Digest key must contain at least 128 bits");
   if (!/^[A-Za-z0-9_-]{1,32}$/.test(options.activeEncryptionKeyId))
     throw new TypeError("Invalid encryption key ID");
-  const active = options.encryptionKeys[options.activeEncryptionKeyId];
+  const digestKey = Uint8Array.from(options.digestKey);
+  const keys = new Map<string, Uint8Array>();
+  for (const [id, key] of Object.entries(options.encryptionKeys)) {
+    if (!/^[A-Za-z0-9_-]{1,32}$/.test(id)) throw new TypeError("Invalid encryption key ID");
+    validateAesKey(key);
+    keys.set(id, Uint8Array.from(key));
+  }
+  const active = keys.get(options.activeEncryptionKeyId);
   if (active === undefined) throw new TypeError("Active encryption key is missing");
-  for (const key of Object.values(options.encryptionKeys)) validateAesKey(key);
 
   return {
     randomBytes(length) {
@@ -27,7 +33,7 @@ export function createWebSecretCrypto(options: WebSecretCryptoOptions): SecretCr
     async digest(value) {
       const key = await crypto.subtle.importKey(
         "raw",
-        copy(options.digestKey),
+        copy(digestKey),
         { name: "HMAC", hash: "SHA-256" },
         false,
         ["sign"],
@@ -58,14 +64,23 @@ export function createWebSecretCrypto(options: WebSecretCryptoOptions): SecretCr
       const keyId = parts[1];
       const ivHex = parts[2];
       const cipherHex = parts[3];
-      if (keyId === undefined || ivHex === undefined || cipherHex === undefined)
+      if (
+        keyId === undefined ||
+        !/^[A-Za-z0-9_-]{1,32}$/.test(keyId) ||
+        ivHex === undefined ||
+        cipherHex === undefined
+      )
         throw new TypeError("Invalid encrypted secret envelope");
-      const material = options.encryptionKeys[keyId];
+      const material = keys.get(keyId);
       if (material === undefined) throw new Error("Encryption key is unavailable");
+      const iv = fromHex(ivHex);
+      const ciphertext = fromHex(cipherHex);
+      if (iv.byteLength !== 12 || ciphertext.byteLength < 16)
+        throw new TypeError("Invalid encrypted secret envelope");
       const decrypted = await crypto.subtle.decrypt(
-        { name: "AES-GCM", iv: fromHex(ivHex), additionalData: new TextEncoder().encode(aad) },
+        { name: "AES-GCM", iv, additionalData: new TextEncoder().encode(aad) },
         await importAes(crypto, material),
-        fromHex(cipherHex),
+        ciphertext,
       );
       return new TextDecoder("utf-8", { fatal: true }).decode(decrypted);
     },

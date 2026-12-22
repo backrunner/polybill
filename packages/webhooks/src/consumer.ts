@@ -4,7 +4,7 @@ import {
   createApplicationStoreMappingLookup,
   type ApplicationMappingStore,
 } from "./mapping-lookup.js";
-import type { InboxRecord, WebhookInboxStore } from "./ports.js";
+import { providerSlug, type InboxRecord, type WebhookInboxStore } from "./ports.js";
 
 export interface WebhookConsumerOptions {
   readonly adapters: ReadonlyMap<string, ProviderAdapter>;
@@ -17,9 +17,7 @@ export function createWebhookConsumer(
   options: WebhookConsumerOptions,
 ): (record: InboxRecord) => Promise<void> {
   return async (record) => {
-    const adapter = options.adapters.get(
-      record.connection.provider === "lemonSqueezy" ? "lemon-squeezy" : record.connection.provider,
-    );
+    const adapter = options.adapters.get(providerSlug(record.connection.provider));
     if (adapter === undefined) {
       await options.inbox.markFailed(record, "adapter_not_configured", false);
       return;
@@ -48,8 +46,16 @@ export function createWebhookConsumer(
           : error instanceof Error
             ? error.name
             : "unknown_error";
-      await options.inbox.markFailed(record, errorCode, true);
-      throw error;
+      const retryable =
+        error instanceof PolybillError
+          ? error.retryable
+          : !(
+              error instanceof TypeError ||
+              error instanceof SyntaxError ||
+              error instanceof RangeError
+            );
+      await options.inbox.markFailed(record, errorCode, retryable);
+      if (retryable) throw error;
     }
   };
 }

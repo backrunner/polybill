@@ -30,6 +30,20 @@ export function checkCommercialPolicy(
   policy: CommercialPolicy,
   terms: CommercialTermsSnapshot,
 ): readonly CommercialPolicyViolation[] {
+  if (
+    policy.sellerOfRecord !== undefined &&
+    policy.sellerOfRecord !== "provider_required" &&
+    policy.sellerOfRecord !== "merchant_allowed"
+  ) {
+    throw new TypeError("Commercial policy sellerOfRecord requirement is invalid");
+  }
+  if (
+    policy.taxInvoice !== undefined &&
+    policy.taxInvoice !== "provider_required" &&
+    policy.taxInvoice !== "merchant_allowed"
+  ) {
+    throw new TypeError("Commercial policy taxInvoice requirement is invalid");
+  }
   const violations: CommercialPolicyViolation[] = [];
   if (policy.sellerOfRecord === "provider_required" && terms.sellerOfRecord !== "provider") {
     violations.push(

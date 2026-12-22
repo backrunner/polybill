@@ -253,6 +253,90 @@ describe("migration toolkit", () => {
         },
       ),
     ).resolves.toBe(0);
+    await expect(
+      runMigrationCli(["resume", "--plan", "migration-001"], backend, {
+        write: (value) => output.push(value),
+      }),
+    ).resolves.toBe(1);
+    expect(output.at(-1)).toContain("requires --yes");
+  });
+
+  it("enforces dependsOn ordering under concurrent apply and rejects tampered cutover plans", async () => {
+    const plan = await productPlan();
+    const order: string[] = [];
+    const base = fakeTarget();
+    const target: MigrationTarget = {
+      ...base,
+      async create(item, key) {
+        if (item.key === "product") {
+          await new Promise((resolve) => globalThis.setTimeout(resolve, 25));
+        }
+        order.push(item.key);
+        return base.create(item, key);
+      },
+    };
+    const store = new MemoryMigrationStore();
+    const runner = new MigrationRunner({ store, target });
+    // Two concurrent workers applying the same plan must never run `price` before `product` finishes.
+    await Promise.all([runner.apply(plan), runner.apply(plan)]);
+    await runner.apply(plan);
+    expect(order).toEqual(["product", "price"]);
+    await runner.verify(plan);
+    await expect(runner.cutover({ ...plan, mode: "shadow_read" })).rejects.toThrow();
+  });
+
+  it("blocks plans with item-level blocker losses and redacts credential secrets", async () => {
+    const blocked = await planMigration({
+      ...basePlanInput("new_sales_cutover"),
+      targetCapabilities: { ...snapshot("provider"), capabilities: {} },
+      items: [
+        {
+          key: "prod_1",
+          entityType: "product",
+          sourceId: "prod_src",
+          payload: {
+            name: "Pro",
+            company: "Acme Corp",
+            expand: true,
+            access_token: "tok_live_123",
+            cardPan: "4111111111111111",
+            password: "pw",
+            client_secret: "cs_123",
+          },
+        },
+      ],
+    });
+    expect(blocked.phase).toBe("blocked");
+    expect(blocked.items[0]?.desired).toEqual({ name: "Pro", company: "Acme Corp", expand: true });
+    const analysis = await analyzeSource(
+      {
+        async scan() {
+          return {
+            items: [
+              {
+                id: "cust_1",
+                company: "Acme Corp",
+                access_token: "tok_secret",
+                cardPan: "4111111111111111",
+                password: "pw",
+                client_secret: "cs_secret",
+              },
+            ],
+          };
+        },
+      },
+      ["customer"],
+    );
+    expect(analysis.samples.customer).toEqual([
+      {
+        id: "cust_1",
+        company: "Acme Corp",
+        access_token: "[REDACTED]",
+        cardPan: "[REDACTED]",
+        password: "[REDACTED]",
+        client_secret: "[REDACTED]",
+      },
+    ]);
   });
 });
 
